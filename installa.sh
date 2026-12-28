@@ -6,8 +6,11 @@ QUI=$PWD
 [ "$EUID" -ne 0 ] || { echo "Lancialo come utente normale, non con sudo."; exit 1; }
 
 echo "==> Pacchetti"
-sudo pacman -S --needed python ffmpeg quickjs
-sudo pacman -S --needed deno || echo "Deno non installato: userò QuickJS."
+sudo pacman -S --needed python ffmpeg
+# A YouTube serve un motore JavaScript: ne basta uno, il server sceglie quello che parte su questa CPU.
+for MOTORE in deno quickjs-ng; do
+  sudo pacman -S --needed "$MOTORE" || echo "$MOTORE non installato, proseguo."
+done
 
 echo "==> yt-dlp"
 python -m venv .venv
