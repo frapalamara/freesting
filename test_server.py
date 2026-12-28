@@ -54,6 +54,12 @@ class Prove(unittest.TestCase):
         self.assertNotIn("<script>", corpo)
         self.assertIn("1:01", corpo)
 
+    def test_lettore_adatto_al_browser(self):
+        vecchia = "Mozilla/5.0 (SmartHub; SMART-TV; U; Linux/SmartTV) AppleWebKit/531.2+ (KHTML, like Gecko) WebBrowser/1.0"
+        self.assertIn(b"lettore.swf", self.get("/prova", **{"User-Agent": vecchia})[1])
+        self.assertIn(b"<video", self.get("/prova")[1])
+        self.assertEqual(self.get("/lettore.swf")[0].status, 200)
+
     def test_solo_rete_locale(self):
         with mock.patch.object(server.ipaddress, "ip_address") as ip:
             ip.return_value.is_private = False

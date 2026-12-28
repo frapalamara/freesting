@@ -6,7 +6,7 @@ QUI=$PWD
 [ "$EUID" -ne 0 ] || { echo "Lancialo come utente normale, non con sudo."; exit 1; }
 
 echo "==> Pacchetti"
-sudo pacman -S --needed python ffmpeg
+sudo pacman -S --needed python ffmpeg minidlna
 # A YouTube serve un motore JavaScript: ne basta uno, il server sceglie quello che parte su questa CPU.
 for MOTORE in deno quickjs-ng; do
   sudo pacman -S --needed "$MOTORE" || echo "$MOTORE non installato, proseguo."
@@ -41,17 +41,47 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 EOF
+
+echo "==> AllShare (DLNA)"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/pannello-tv"
+mkdir -p "$CACHE/video" "$CACHE/dlna"
+rm -f "$CACHE"/*.mp4   # video scaricati dalla prima versione, senza titolo
+cat > "$CACHE/minidlna.conf" <<EOF
+port=8200
+friendly_name=Pannello TV
+media_dir=V,$CACHE/video
+media_dir=V,$QUI/static
+db_dir=$CACHE/dlna
+log_dir=$CACHE/dlna
+root_container=B
+inotify=yes
+EOF
+cat > ~/.config/systemd/user/pannello-tv-dlna.service <<EOF
+[Unit]
+Description=Pannello TV - AllShare/DLNA
+
+[Service]
+ExecStart=/usr/bin/minidlnad -S -r -f "$CACHE/minidlna.conf" -P "$CACHE/dlna/minidlna.pid"
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+
 systemctl --user daemon-reload
-systemctl --user enable pannello-tv
-systemctl --user restart pannello-tv
+systemctl --user enable pannello-tv pannello-tv-dlna
+systemctl --user restart pannello-tv pannello-tv-dlna
 sudo loginctl enable-linger "$USER"
 
 SCHEDA=$(ip -4 route show default | awk '{for (i=1; i<NF; i++) if ($i == "dev") {print $(i+1); exit}}')
 IP=$(ip -4 route get 1.1.1.1 | awk '{for (i=1; i<NF; i++) if ($i == "src") {print $(i+1); exit}}')
 RETE=$(ip -4 route show dev "$SCHEDA" scope link | awk '$1 ~ /\// {print $1; exit}')
 if command -v ufw >/dev/null && [ -n "$RETE" ]; then
-  echo "==> Firewall: apro la porta $PORTA solo per $RETE"
+  echo "==> Firewall: apro le porte $PORTA, 8200 e 1900 (AllShare) solo per $RETE"
   sudo ufw allow from "$RETE" to any port "$PORTA" proto tcp
+  sudo ufw allow from "$RETE" to any port 8200 proto tcp
+  sudo ufw allow from "$RETE" to any port 1900 proto udp
 fi
 
 read -rp "Tenere acceso il PC anche con lo schermo chiuso? [s/N] " RISPOSTA

@@ -49,6 +49,11 @@ i più vecchi si cancellano da soli. Niente dirette né video oltre le 3 ore.
 yt-dlp non è uno strumento ufficiale: i termini di YouTube non consentono di scaricare i video
 senza autorizzazione, e ogni tanto smette di funzionare. In quel caso il server prova ad aggiornarlo da solo.
 
+## Guardare i video
+
+- Nel browser: le Samsung del 2011 usano un piccolo lettore Flash (`static/lettore.swf`, sorgente in `flash/`), tutti gli altri il lettore normale.
+- Con il lettore della TV: Smart Hub → AllShare → **Pannello TV**. Ci trovi i video già scaricati, con il titolo.
+
 ## Se qualcosa non va
 
 | Problema | Cosa fare |
@@ -56,15 +61,15 @@ senza autorizzazione, e ogni tanto smette di funzionare. In quel caso il server 
 | La pagina non si apre dalla TV | Provala dal telefono. `systemctl --user status pannello-tv` e `sudo ufw status` |
 | Errore con un video | `journalctl --user -u pannello-tv -n 50` |
 | Aggiornare yt-dlp a mano | `.venv/bin/pip install -U "yt-dlp[default]"` |
-| Aggiornare il pannello | `git pull && systemctl --user restart pannello-tv` |
+| Aggiornare il pannello | `git pull && ./installa.sh` |
 
 Non c'è password: chi è sulla tua rete può usarlo. Non aprire la porta sul router verso Internet.
 
 ## Disinstallare
 
 ```bash
-systemctl --user disable --now pannello-tv
-rm ~/.config/systemd/user/pannello-tv.service
+systemctl --user disable --now pannello-tv pannello-tv-dlna
+rm ~/.config/systemd/user/pannello-tv*.service
 rm -r ~/.cache/pannello-tv
 sudo rm -f /etc/systemd/logind.conf.d/pannello-tv.conf
 sudo ufw status numbered   # poi: sudo ufw delete NUMERO

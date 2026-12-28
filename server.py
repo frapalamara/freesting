@@ -22,6 +22,7 @@ from pathlib import Path
 
 QUI = Path(__file__).resolve().parent
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pannello-tv"
+VIDEO = CACHE / "video"   # questa cartella è condivisa anche con AllShare/DLNA
 CACHE_MAX = 5 * 1024**3
 DURATA_MAX = 3 * 3600
 ID_VIDEO = re.compile(r"[A-Za-z0-9_-]{11}")
@@ -149,8 +150,13 @@ def aggiorna_ytdlp():
     return subprocess.run([sys.executable, "-m", "pip", "install", "-qU", "yt-dlp[default]"]).returncode == 0
 
 
+def trova(vid):
+    """I file si chiamano "Titolo [id].mp4", così il titolo si legge anche in AllShare."""
+    return next((f for f in VIDEO.glob("*.mp4") if f.stem.endswith("[%s]" % vid)), None)
+
+
 def fai_spazio():
-    file = sorted(CACHE.glob("*.mp4"), key=lambda f: f.stat().st_mtime)
+    file = sorted(VIDEO.glob("*.mp4"), key=lambda f: f.stat().st_mtime)
     totale = sum(f.stat().st_size for f in file)
     while file and totale > CACHE_MAX:
         vecchio = file.pop(0)
@@ -167,9 +173,9 @@ def prova_download(vid):
         ytdlp("--quiet", "--progress", "--newline", "--no-playlist",
               "--progress-template", "download:AVANTI %(progress._percent_str)s",
               "--match-filters", "!is_live & duration <=? %d" % DURATA_MAX,
-              "-f", FORMATO, "--merge-output-format", "mp4",
+              "-f", FORMATO, "--merge-output-format", "mp4", "--windows-filenames",
               "--ppa", "Merger+ffmpeg_o:-movflags +faststart",
-              "-o", str(tmp / "%(id)s.%(ext)s"), "https://www.youtube.com/watch?v=" + vid),
+              "-o", str(tmp / "%(title).80B [%(id)s].%(ext)s"), "https://www.youtube.com/watch?v=" + vid),
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     errore = ""
     for riga in p.stdout:
@@ -178,9 +184,9 @@ def prova_download(vid):
         elif riga.strip():
             errore = riga.strip()
             print("yt-dlp:", errore, file=sys.stderr)
-    fatto = tmp / (vid + ".mp4")
-    if p.wait() == 0 and fatto.exists():
-        fatto.replace(CACHE / fatto.name)
+    fatti = list(tmp.glob("*.mp4"))
+    if p.wait() == 0 and len(fatti) == 1:
+        fatti[0].replace(VIDEO / fatti[0].name)
         return None
     return errore or "Video in diretta, troppo lungo o senza un formato adatto alla TV"
 
@@ -260,12 +266,14 @@ def durata(secondi):
     return "%d:%02d:%02d" % (m // 60, m % 60, s) if m >= 60 else "%d:%02d" % (m, s)
 
 
-def pagina_video(vid, riprova):
+def pagina_video(vid, riprova, agente):
     titolo = titoli.get(vid, "Video")
-    file = CACHE / (vid + ".mp4")
-    if file.exists():
+    file = trova(vid)
+    if file:
+        titolo = file.stem[:-14]
         os.utime(file)  # visto di recente: sarà l'ultimo a essere cancellato
-        return pagina(titolo, INDIETRO + riproduttore("/file/%s.mp4" % vid, 110) + "<h1>%s</h1>" % e(titolo))
+        return pagina(titolo, INDIETRO + riproduttore("/file/%s.mp4" % vid, 110, agente)
+                      + "<h1>%s</h1>" % e(titolo) + ALLSHARE)
     with lavori_lock:
         stato = lavori.get(vid)
         if stato is None or (riprova and isinstance(stato, tuple)):
@@ -278,25 +286,37 @@ def pagina_video(vid, riprova):
                   % (e(titolo), e(stato)), ricarica=4)
 
 
-def riproduttore(url, spazio):
+ALLSHARE = ("<p>Se qui non si vede: Smart Hub, <b>AllShare</b> (o il tasto Source), <b>Pannello TV</b>, "
+            "poi scegli il video dalla cartella.</p>")
+
+
+def riproduttore(url, spazio, agente):
     """Video alto quanto lo schermo meno `spazio` pixel (i browser del 2011 non hanno le unità vh)."""
-    return """<video id="v" src="%s" controls autoplay></video>
+    if "AppleWebKit/531.2" in agente:
+        # Samsung 2011: il tag <video> esiste ma resta nero; quel browser era fatto per Flash.
+        lettore = """<object id="v" type="application/x-shockwave-flash" data="/lettore.swf" width="100%%" height="540">
+<param name="movie" value="/lettore.swf"><param name="flashvars" value="file=%s">
+<param name="allowfullscreen" value="true"><param name="bgcolor" value="#000000">
+<p class="errore">Flash non disponibile su questo browser.</p></object>""" % url
+    else:
+        lettore = '<video id="v" src="%s" controls autoplay></video>' % url
+    return lettore + """
 <script>
 var v = document.getElementById('v'), h = document.documentElement.clientHeight - %d;
-if (h > 200 && document.documentElement.clientWidth > 700) v.style.height = h + 'px';
+if (h > 200 && document.documentElement.clientWidth > 700) { v.style.height = h + 'px'; v.height = h; }
 </script>
-<p><a class="tasto" href="%s">Se non parte, apri il file</a></p>""" % (url, spazio, url)
+<p><a class="tasto" href="%s">Apri il file</a></p>""" % (spazio, url)
 
 
 def pagina_prova(agente):
     return pagina("Prova TV", INDIETRO + """
 <p>Schermo: <b id="s">?</b> - Video MP4: <b id="m">?</b><br>Browser: %s<br>
 Qui sotto devi vedere barre colorate con un contatore e sentire un fischio.</p>""" % e(agente)
-        + riproduttore("/prova.mp4", 290) + """<script>
+        + riproduttore("/prova.mp4", 290, agente) + """<script>
 document.getElementById('s').innerHTML = document.documentElement.clientWidth + ' x ' + document.documentElement.clientHeight;
 document.getElementById('m').innerHTML = !v.canPlayType ? 'il browser non ha il lettore video' :
   (v.canPlayType('video/mp4; codecs="avc1.4D401F, mp4a.40.2"') || 'non dichiarato');
-</script>""")
+</script>""" + ALLSHARE)
 
 
 # ---------- HTTP ----------
@@ -327,6 +347,7 @@ class Richiesta(BaseHTTPRequestHandler):
             url = urllib.parse.urlsplit(self.path)
             q = urllib.parse.parse_qs(url.query)
             sezione, _, resto = url.path.lstrip("/").partition("/")
+            agente = self.headers.get("User-Agent", "?")
             vid = resto.rsplit(".", 1)[0]
             if url.path == "/":
                 self.testo(pagina_home())
@@ -335,15 +356,17 @@ class Richiesta(BaseHTTPRequestHandler):
             elif url.path == "/youtube":
                 self.testo(pagina_youtube(q.get("q", [""])[0].strip()[:200]))
             elif url.path == "/prova":
-                self.testo(pagina_prova(self.headers.get("User-Agent", "?")))
+                self.testo(pagina_prova(agente))
             elif url.path == "/prova.mp4":
                 self.file(QUI / "static/prova.mp4", "video/mp4")
             elif url.path == "/stile.css":
                 self.file(QUI / "static/stile.css", "text/css; charset=utf-8")
+            elif url.path == "/lettore.swf":
+                self.file(QUI / "static/lettore.swf", "application/x-shockwave-flash")
             elif sezione == "video" and ID_VIDEO.fullmatch(vid):
-                self.testo(pagina_video(vid, "riprova" in q))
+                self.testo(pagina_video(vid, "riprova" in q, agente))
             elif sezione == "file" and ID_VIDEO.fullmatch(vid):
-                self.file(CACHE / (vid + ".mp4"), "video/mp4")
+                self.file(trova(vid) or VIDEO / "assente", "video/mp4")
             elif sezione == "copertina" and ID_VIDEO.fullmatch(vid):
                 self.copertina(vid)
             else:
@@ -389,6 +412,9 @@ class Richiesta(BaseHTTPRequestHandler):
                 parte = intervallo(self.headers.get("Range"), totale)
             except ValueError:
                 return self.testate(416, tipo, 0, Content_Range="bytes */%d" % totale)
+            if tipo != "text/css; charset=utf-8":  # per capire dal registro cosa chiede la TV
+                print(self.client_address[0], self.command, self.path, self.headers.get("Range"),
+                      self.headers.get("User-Agent"), flush=True)
             inizio, fine = parte or (0, totale - 1)
             altre = {"Accept_Ranges": "bytes"}
             if parte:
@@ -416,7 +442,7 @@ def main():
     for c in config["collegamenti"]:
         if not c["url"].startswith(("http://", "https://")):
             sys.exit("config.json: l'indirizzo di %r deve iniziare con http:// o https://" % c["nome"])
-    CACHE.mkdir(parents=True, exist_ok=True)
+    VIDEO.mkdir(parents=True, exist_ok=True)
     RUNTIME = runtime_js()
     print("Motore JavaScript per YouTube:", RUNTIME or "NESSUNO (YouTube potrebbe non funzionare)", flush=True)
     threading.Thread(target=aggiorna_meteo, daemon=True).start()
