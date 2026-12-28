@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Installa il pannello su Omarchy / Arch. Si può rilanciare senza problemi.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+QUI=$PWD
+[ "$EUID" -ne 0 ] || { echo "Lancialo come utente normale, non con sudo."; exit 1; }
+
+echo "==> Pacchetti"
+sudo pacman -S --needed python ffmpeg quickjs
+sudo pacman -S --needed deno || echo "Deno non installato: userò QuickJS."
+
+echo "==> yt-dlp"
+python -m venv .venv
+.venv/bin/pip install -qU "yt-dlp[default]"
+
+if [ ! -f config.json ]; then
+  read -rp "Città per il meteo [Roma]: " CITTA
+  CITTA="${CITTA:-Roma}" python - <<'EOF'
+import json, os
+c = json.load(open("config.esempio.json"))
+c["citta"] = os.environ["CITTA"]
+json.dump(c, open("config.json", "w"), indent=2, ensure_ascii=False)
+EOF
+fi
+PORTA=$(python -c 'import json; print(json.load(open("config.json"))["porta"])')
+
+echo "==> Avvio automatico"
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/pannello-tv.service <<EOF
+[Unit]
+Description=Pannello TV
+
+[Service]
+ExecStart="$QUI/.venv/bin/python" "$QUI/server.py"
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable pannello-tv
+systemctl --user restart pannello-tv
+sudo loginctl enable-linger "$USER"
+
+SCHEDA=$(ip -4 route show default | awk '{for (i=1; i<NF; i++) if ($i == "dev") {print $(i+1); exit}}')
+IP=$(ip -4 route get 1.1.1.1 | awk '{for (i=1; i<NF; i++) if ($i == "src") {print $(i+1); exit}}')
+RETE=$(ip -4 route show dev "$SCHEDA" scope link | awk '$1 ~ /\// {print $1; exit}')
+if command -v ufw >/dev/null && [ -n "$RETE" ]; then
+  echo "==> Firewall: apro la porta $PORTA solo per $RETE"
+  sudo ufw allow from "$RETE" to any port "$PORTA" proto tcp
+fi
+
+read -rp "Tenere acceso il PC anche con lo schermo chiuso? [s/N] " RISPOSTA
+if [[ "$RISPOSTA" == [sS]* ]]; then
+  sudo mkdir -p /etc/systemd/logind.conf.d
+  printf '[Login]\nHandleLidSwitch=ignore\nHandleLidSwitchExternalPower=ignore\n' |
+    sudo tee /etc/systemd/logind.conf.d/pannello-tv.conf >/dev/null
+  echo "Attivo dal prossimo riavvio."
+fi
+
+echo
+echo "Fatto. Sulla TV apri:  http://$IP:$PORTA"

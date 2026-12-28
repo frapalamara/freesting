@@ -1,0 +1,41 @@
+/* Solo CSS che un browser TV del 2011 capisce: niente flex, grid o variabili. */
+body { margin: 0; background: #1a1b26; color: #c0caf5; font-family: Arial, sans-serif; font-size: 22px; line-height: 1.4; }
+#pagina { padding: 24px 40px; max-width: 1200px; margin: 0 auto; }
+a { color: #7aa2f7; text-decoration: none; }
+a:focus, a:hover, input:focus { outline: 5px solid #e0af68; }
+h1 { font-size: 28px; }
+
+.ora { font-size: 110px; line-height: 1; font-weight: bold; color: #ffffff; }
+.data { font-size: 30px; }
+.meteo { font-size: 28px; color: #7dcfff; margin: 14px 0; }
+.dato { display: inline-block; margin-right: 28px; color: #a9b1d6; }
+.dato b { color: #9ece6a; }
+
+.app { margin-top: 30px; }
+.icona { display: inline-block; width: 230px; padding: 38px 10px; margin: 0 16px 16px 0; background: #7aa2f7; color: #1a1b26; font-size: 28px; font-weight: bold; text-align: center; vertical-align: top; }
+
+.tasto { display: inline-block; padding: 10px 22px; border: 0; background: #7aa2f7; color: #1a1b26; font-size: 22px; font-weight: bold; }
+.barra { margin: 0 0 20px 0; }
+label { display: block; }
+input { font-family: Arial, sans-serif; }
+#q { width: 55%; padding: 10px; border: 0; font-size: 24px; background: #ffffff; color: #1a1b26; }
+
+.video { margin-top: 24px; }
+.scheda { display: inline-block; width: 240px; margin: 0 16px 22px 0; vertical-align: top; font-size: 18px; }
+.scheda img { display: block; background: #24283b; border: 0; }
+.scheda span { display: block; overflow: hidden; }
+.titolo { max-height: 50px; color: #ffffff; margin-top: 6px; }
+.canale { color: #a9b1d6; font-size: 16px; }
+video { display: block; width: 100%; max-width: 960px; height: 540px; background: #000000; margin-bottom: 14px; }
+.attesa { font-size: 32px; color: #e0af68; }
+.errore { color: #f7768e; }
+
+@media (max-width: 700px) {
+  #pagina { padding: 16px; }
+  .ora { font-size: 80px; }
+  .icona { display: block; width: auto; margin-right: 0; }
+  #q { width: 94%; margin-bottom: 10px; }
+  .scheda { display: block; width: auto; }
+  .scheda img { width: 100%; height: auto; }
+  video { height: auto; }
+}
