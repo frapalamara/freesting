@@ -23,6 +23,14 @@ Consigli:
 - se il disco è cifrato, dopo un riavvio va inserita la password sul PC prima che il server parta;
 - se il PC va in sospensione da solo, il pannello non risponde: disattiva la sospensione.
 
+## Trasmettere alla TV (come un Chromecast)
+
+Dal telefono apri il pannello → **YouTube** → cerca, o incolla un link → **Guarda sulla TV**.
+Il video parte mentre sta ancora arrivando. Dal **Telecomando** metti in pausa o fermi.
+
+- La TV deve essere accesa. La prima volta può chiedere di autorizzare il PC: scegli *Consenti*.
+- Durante la trasmissione in tempo reale non si può saltare avanti; con "Scarica tutto e poi trasmetti" sì.
+
 ## Pulsanti e città
 
 Modifica `config.json`, poi `systemctl --user restart pannello-tv`:
@@ -42,8 +50,8 @@ La TV è vecchia: molti siti `https://` moderni non si apriranno. Se cambi la po
 ## Come funziona YouTube
 
 La TV non riesce più ad aprire youtube.com, quindi il PC scarica il video con
-[yt-dlp](https://github.com/yt-dlp/yt-dlp) in H.264 (massimo 720p) e lo passa alla TV.
-Il video parte quando il download è finito. Restano al massimo 5 GB in `~/.cache/pannello-tv`;
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) in H.264 (massimo 720p) e lo passa alla TV, senza convertirlo.
+I video visti con "Guarda su questo schermo" si scaricano prima per intero: ne restano al massimo 5 GB in `~/.cache/pannello-tv`;
 i più vecchi si cancellano da soli. Niente dirette né video oltre le 3 ore.
 
 yt-dlp non è uno strumento ufficiale: i termini di YouTube non consentono di scaricare i video

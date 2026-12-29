@@ -15,6 +15,9 @@ h1 { font-size: 28px; }
 .icona { display: inline-block; width: 230px; padding: 38px 10px; margin: 0 16px 16px 0; background: #7aa2f7; color: #1a1b26; font-size: 28px; font-weight: bold; text-align: center; vertical-align: top; }
 
 .tasto { display: inline-block; padding: 10px 22px; border: 0; background: #7aa2f7; color: #1a1b26; font-size: 22px; font-weight: bold; }
+.grande { padding: 22px 34px; font-size: 28px; margin: 0 8px 14px 0; }
+.secondario { background: #3b4261; color: #ffffff; }
+button { font-family: Arial, sans-serif; cursor: pointer; }
 .barra { margin: 0 0 20px 0; }
 label { display: block; }
 input { font-family: Arial, sans-serif; }

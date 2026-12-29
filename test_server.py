@@ -60,6 +60,27 @@ class Prove(unittest.TestCase):
         self.assertIn(b"<video", self.get("/prova")[1])
         self.assertEqual(self.get("/lettore.swf")[0].status, 200)
 
+    def post(self, percorso, corpo, **testate):
+        c = http.client.HTTPConnection("127.0.0.1", self.srv.server_port, timeout=10)
+        c.request("POST", percorso, corpo, testate)
+        r = c.getresponse()
+        r.read()
+        c.close()
+        return r
+
+    def test_comandi_tv(self):
+        with mock.patch.object(server, "trasmetti") as trasmetti:
+            self.assertEqual(self.post("/tv/trasmetti", "vid=abcdefghij-").getheader("Location"), "/tv")
+            trasmetti.assert_called_once_with("abcdefghij-", False)
+            self.assertEqual(self.post("/tv/trasmetti", "vid=../../etc").status, 400)
+            self.assertEqual(self.post("/tv/trasmetti", "vid=abcdefghij-", Origin="http://altrosito.it").status, 403)
+            trasmetti.assert_called_once()
+
+    def test_link_incollato(self):
+        for link in ("https://youtu.be/abcdefghij-?si=x", "https://www.youtube.com/watch?app=m%26v=abcdefghij-",
+                     "https://youtube.com/shorts/abcdefghij-"):
+            self.assertEqual(self.get("/youtube?q=" + link)[0].getheader("Location"), "/video/abcdefghij-", link)
+
     def test_solo_rete_locale(self):
         with mock.patch.object(server.ipaddress, "ip_address") as ip:
             ip.return_value.is_private = False

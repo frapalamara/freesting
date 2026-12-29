@@ -78,10 +78,11 @@ SCHEDA=$(ip -4 route show default | awk '{for (i=1; i<NF; i++) if ($i == "dev") 
 IP=$(ip -4 route get 1.1.1.1 | awk '{for (i=1; i<NF; i++) if ($i == "src") {print $(i+1); exit}}')
 RETE=$(ip -4 route show dev "$SCHEDA" scope link | awk '$1 ~ /\// {print $1; exit}')
 if command -v ufw >/dev/null && [ -n "$RETE" ]; then
-  echo "==> Firewall: apro le porte $PORTA, 8200 e 1900 (AllShare) solo per $RETE"
+  echo "==> Firewall: apro le porte $PORTA, 8200, 1900 e 8201 (AllShare) solo per $RETE"
   sudo ufw allow from "$RETE" to any port "$PORTA" proto tcp
   sudo ufw allow from "$RETE" to any port 8200 proto tcp
   sudo ufw allow from "$RETE" to any port 1900 proto udp
+  sudo ufw allow from "$RETE" to any port 8201 proto udp   # risposte della TV quando la cerchiamo
 fi
 
 read -rp "Tenere acceso il PC anche con lo schermo chiuso? [s/N] " RISPOSTA

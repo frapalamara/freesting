@@ -20,12 +20,15 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import tv
+
 QUI = Path(__file__).resolve().parent
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pannello-tv"
 VIDEO = CACHE / "video"   # questa cartella è condivisa anche con AllShare/DLNA
 CACHE_MAX = 5 * 1024**3
 DURATA_MAX = 3 * 3600
 ID_VIDEO = re.compile(r"[A-Za-z0-9_-]{11}")
+LINK_YOUTUBE = re.compile(r"(?:youtu\.be/|youtube\.com/(?:shorts/|live/|embed/|watch\?(?:\S*&)?v=))([A-Za-z0-9_-]{11})")
 GIORNI = "lunedì martedì mercoledì giovedì venerdì sabato domenica".split()
 MESI = ("gennaio febbraio marzo aprile maggio giugno luglio agosto "
         "settembre ottobre novembre dicembre").split()
@@ -39,6 +42,7 @@ titoli = {}          # id video -> titolo, dalle ricerche fatte
 lavori_lock = threading.Lock()
 un_download = threading.Lock()   # con 2 GB di RAM ne basta uno alla volta
 ultimo_aggiornamento = 0.0
+trasmissione = None  # la Trasmissione in corso verso la TV
 
 e = html.escape
 
@@ -209,6 +213,159 @@ def lavora(vid):
         lavori[vid] = ("errore", str(err))
 
 
+# ---------- trasmissione alla TV ----------
+
+class Trasmissione:
+    """Manda un video al lettore della TV mentre sta ancora arrivando da YouTube.
+
+    yt-dlp scarica video e audio, ffmpeg li unisce senza ricodificarli in un file .ts che cresce,
+    e la TV lo legge da /diretta/ID.ts. Se il video è già completo usa quello.
+    """
+
+    def __init__(self, vid, completo):
+        self.vid, self.completo = vid, completo
+        self.titolo = titoli.get(vid, "Video")
+        self.testo, self.errore, self.tv = "Preparo...", False, None
+        self.file = CACHE / "diretta" / (vid + ".ts")
+        self.finito = self.fermata = False
+        self.processi = []
+        self.lucchetto = threading.Lock()
+
+    def avvia_processo(self, comando, **opzioni):
+        with self.lucchetto:
+            if self.fermata:
+                raise InterruptedError
+            p = subprocess.Popen(comando, **opzioni)
+            self.processi.append(p)
+            return p
+
+    def chiudi(self):
+        with self.lucchetto:
+            self.fermata = True
+            for p in self.processi:
+                if p.poll() is None:
+                    p.kill()
+
+    def leggi_info(self):
+        for tentativo in (1, 2):
+            p = self.avvia_processo(
+                ytdlp("-J", "--no-playlist", "--match-filters", "!is_live & duration <=? %d" % DURATA_MAX,
+                      "-f", FORMATO, "https://www.youtube.com/watch?v=" + self.vid),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            uscita, errori = p.communicate()
+            if self.fermata:
+                raise InterruptedError
+            if p.returncode == 0:
+                info = json.loads(uscita or "null")
+                if not info or "format_id" not in info:  # scartato dal filtro
+                    raise RuntimeError("Video in diretta o troppo lungo")
+                return info
+            print("yt-dlp:", errori.strip(), file=sys.stderr, flush=True)
+            if tentativo == 1:
+                self.testo = "Aggiorno yt-dlp e riprovo..."
+                if not aggiorna_ytdlp():
+                    break
+        raise RuntimeError(errori.strip()[-300:] or "YouTube non risponde")
+
+    def prepara_flusso(self):
+        info = self.leggi_info()
+        self.titolo = info.get("title") or self.titolo
+        shutil.rmtree(self.file.parent, ignore_errors=True)
+        self.file.parent.mkdir(parents=True)
+        dati = self.file.with_suffix(".json")
+        dati.write_text(json.dumps(info))
+        formati = info.get("requested_formats") or [info]
+        sorgenti = [self.avvia_processo(ytdlp("--quiet", "--load-info-json", str(dati),
+                                              "-f", f["format_id"], "-o", "-"), stdout=subprocess.PIPE)
+                    for f in formati]
+        tubi = [p.stdout.fileno() for p in sorgenti]
+        ingressi = [x for t in tubi for x in ("-i", "pipe:%d" % t)]
+        ffmpeg = self.avvia_processo(
+            ["ffmpeg", "-nostdin", "-v", "error", *ingressi, "-map", "0:v:0", "-map", "%d:a:0" % (len(tubi) - 1),
+             "-c", "copy", "-f", "mpegts", "-y", str(self.file)], pass_fds=tubi)
+        for p in sorgenti:
+            p.stdout.close()
+
+        def aspetta():
+            ffmpeg.wait()
+            self.finito = True
+        threading.Thread(target=aspetta, daemon=True).start()
+        self.testo = "Carico i primi secondi..."
+        while not self.finito and not (self.file.exists() and self.file.stat().st_size > 3_000_000):
+            time.sleep(0.2)
+        if self.fermata:
+            raise InterruptedError
+        if not self.file.exists() or not self.file.stat().st_size:
+            raise RuntimeError("Il video non arriva da YouTube")
+
+    def esegui(self):
+        try:
+            self.testo = "Cerco la TV..."
+            self.tv = tv.trova_tv()
+            if self.completo and not trova(self.vid):
+                self.testo = "Scarico tutto il video..."
+                lavora(self.vid)
+                errore = lavori.get(self.vid)
+                if isinstance(errore, tuple):
+                    raise RuntimeError(errore[1])
+            pronto = trova(self.vid)
+            if pronto:
+                self.titolo = pronto.stem[:-14]
+                percorso, tipo = "/file/%s.mp4" % self.vid, "video/mp4"
+            else:
+                self.testo = "Chiedo il video a YouTube..."
+                self.prepara_flusso()
+                percorso, tipo = "/diretta/%s.ts" % self.vid, "video/mpeg"
+            if self.fermata:
+                return
+            self.testo = "Avvio sulla TV... Se la TV chiede conferma, scegli Consenti."
+            url = "http://%s:%d%s" % (tv.indirizzo_locale(self.tv), config["porta"], percorso)
+            tv.riproduci(self.tv, url, self.titolo, tipo)
+            self.testo = "Inviato alla TV"
+        except InterruptedError:
+            pass
+        except Exception as err:
+            print("trasmissione:", repr(err), file=sys.stderr, flush=True)
+            self.chiudi()
+            self.testo, self.errore = str(err), True
+
+    def descrizione(self):
+        if self.testo != "Inviato alla TV":
+            return self.testo
+        try:
+            stato = tv.stato(self.tv)
+        except (OSError, tv.ErroreTV):
+            return "La TV non risponde"
+        return {"PLAYING": "In riproduzione", "PAUSED_PLAYBACK": "In pausa", "TRANSITIONING": "La TV sta caricando...",
+                "STOPPED": "Fermo", "NO_MEDIA_PRESENT": "Fermo"}.get(stato, stato)
+
+
+def trasmetti(vid, completo):
+    global trasmissione
+    with lavori_lock:
+        if trasmissione:
+            trasmissione.chiudi()
+        trasmissione = Trasmissione(vid, completo)
+        threading.Thread(target=trasmissione.esegui, daemon=True).start()
+
+
+def comanda(azione):
+    t = trasmissione
+    if not t:
+        return
+    if azione == "ferma":
+        t.chiudi()
+        t.testo = "Fermato"
+    if t.tv:
+        try:
+            if azione == "riprendi":
+                tv.comando(t.tv, "Play", Speed="1")
+            else:
+                tv.comando(t.tv, {"ferma": "Stop", "pausa": "Pause"}[azione])
+        except (OSError, tv.ErroreTV) as err:
+            print("comando TV:", err, file=sys.stderr, flush=True)
+
+
 # ---------- pagine ----------
 
 def pagina(titolo, corpo, ricarica=0):
@@ -224,26 +381,17 @@ INDIETRO = '<p class="barra"><a class="tasto" href="/">Home</a> <a class="tasto"
 
 
 def pagina_home():
-    app = [("YouTube", "/youtube"), ("Prova TV", "/prova")]
+    app = [("YouTube", "/youtube"), ("Telecomando", "/tv"), ("Prova TV", "/prova")]
     app += [(c["nome"], c["url"]) for c in config["collegamenti"]]
     return pagina("Pannello", '<div id="stato">%s</div><div class="app">%s</div>%s' % (
         html_stato(),
         " ".join('<a class="icona" href="%s">%s</a>' % (e(u), e(n)) for n, u in app),
-        """<script>
-setInterval(function () {
-  var x = new XMLHttpRequest();
-  x.onreadystatechange = function () {
-    if (x.readyState == 4 && x.status == 200) document.getElementById('stato').innerHTML = x.responseText;
-  };
-  x.open('GET', '/stato?' + new Date().getTime(), true);
-  x.send(null);
-}, 20000);
-</script>"""))
+        aggiorna_stato("/stato", 20000)))
 
 
 def pagina_youtube(testo):
     corpo = """<p class="barra"><a class="tasto" href="/">Home</a></p>
-<form action="/youtube" method="get"><label for="q">Cerca su YouTube</label>
+<form action="/youtube" method="get"><label for="q">Cerca su YouTube o incolla un link</label>
 <input id="q" name="q" type="text" value="%s"> <input class="tasto" type="submit" value="Cerca"></form>""" % e(testo)
     if testo:
         try:
@@ -266,6 +414,46 @@ def durata(secondi):
     return "%d:%02d:%02d" % (m // 60, m % 60, s) if m >= 60 else "%d:%02d" % (m, s)
 
 
+def pagina_scelta(vid):
+    file = trova(vid)
+    titolo = file.stem[:-14] if file else titoli.get(vid, "Video")
+    return pagina(titolo, INDIETRO + """<p><img src="/copertina/%s.jpg" alt="" width="320" height="180"></p><h1>%s</h1>
+<form action="/tv/trasmetti" method="post"><input type="hidden" name="vid" value="%s">
+<input class="tasto grande" type="submit" value="Guarda sulla TV"></form>
+<p><a class="tasto secondario" href="/video/%s?qui=1">Guarda su questo schermo</a></p>""" % (vid, e(titolo), vid, vid))
+
+
+def html_tv():
+    t = trasmissione
+    if not t:
+        return "<p>Niente in riproduzione. Scegli un video da YouTube.</p>"
+    return '<h1>%s</h1><p class="%s">%s</p>' % (e(t.titolo), "errore" if t.errore else "attesa", e(t.descrizione()))
+
+
+def pagina_tv():
+    tasti = " ".join('<button class="tasto grande" name="azione" value="%s">%s</button>' % c
+                     for c in (("pausa", "Pausa"), ("riprendi", "Riprendi"), ("ferma", "Ferma")))
+    riprova = """<p>Non parte? Così aspetti il download, ma la TV riceve un file normale:</p>
+<form action="/tv/trasmetti" method="post"><input type="hidden" name="vid" value="%s">
+<input type="hidden" name="completo" value="1">
+<input class="tasto secondario" type="submit" value="Scarica tutto e poi trasmetti"></form>""" % trasmissione.vid if trasmissione else ""
+    return pagina("Telecomando", INDIETRO + '<div id="stato">%s</div><form action="/tv/comando" method="post">%s</form>%s%s' % (
+        html_tv(), tasti, riprova, aggiorna_stato("/tv/stato", 2500)))
+
+
+def aggiorna_stato(url, ogni):
+    return """<script>
+setInterval(function () {
+  var x = new XMLHttpRequest();
+  x.onreadystatechange = function () {
+    if (x.readyState == 4 && x.status == 200) document.getElementById('stato').innerHTML = x.responseText;
+  };
+  x.open('GET', '%s?' + new Date().getTime(), true);
+  x.send(null);
+}, %d);
+</script>""" % (url, ogni)
+
+
 def pagina_video(vid, riprova, agente):
     titolo = titoli.get(vid, "Video")
     file = trova(vid)
@@ -280,7 +468,7 @@ def pagina_video(vid, riprova, agente):
             stato = lavori[vid] = "In coda..."
             threading.Thread(target=lavora, args=(vid,), daemon=True).start()
     if isinstance(stato, tuple):
-        return pagina(titolo, INDIETRO + '<h1>%s</h1><p class="errore">%s</p><p><a class="tasto" href="/video/%s?riprova=1">Riprova</a></p>'
+        return pagina(titolo, INDIETRO + '<h1>%s</h1><p class="errore">%s</p><p><a class="tasto" href="/video/%s?qui=1&amp;riprova=1">Riprova</a></p>'
                       % (e(titolo), e(stato[1]), vid))
     return pagina(titolo, INDIETRO + '<h1>%s</h1><p class="attesa">%s</p><p>Il video parte da solo appena pronto.</p>'
                   % (e(titolo), e(stato)), ricarica=4)
@@ -354,7 +542,18 @@ class Richiesta(BaseHTTPRequestHandler):
             elif url.path == "/stato":
                 self.testo(html_stato())
             elif url.path == "/youtube":
-                self.testo(pagina_youtube(q.get("q", [""])[0].strip()[:200]))
+                testo = q.get("q", [""])[0].strip()[:200]
+                link = LINK_YOUTUBE.search(testo)
+                if link:
+                    self.vai("/video/" + link.group(1))
+                else:
+                    self.testo(pagina_youtube(testo))
+            elif url.path == "/tv":
+                self.testo(pagina_tv())
+            elif url.path == "/tv/stato":
+                self.testo(html_tv())
+            elif sezione == "diretta" and trasmissione and vid == trasmissione.vid:
+                self.flusso(trasmissione)
             elif url.path == "/prova":
                 self.testo(pagina_prova(agente))
             elif url.path == "/prova.mp4":
@@ -364,7 +563,7 @@ class Richiesta(BaseHTTPRequestHandler):
             elif url.path == "/lettore.swf":
                 self.file(QUI / "static/lettore.swf", "application/x-shockwave-flash")
             elif sezione == "video" and ID_VIDEO.fullmatch(vid):
-                self.testo(pagina_video(vid, "riprova" in q, agente))
+                self.testo(pagina_video(vid, "riprova" in q, agente) if "qui" in q else pagina_scelta(vid))
             elif sezione == "file" and ID_VIDEO.fullmatch(vid):
                 self.file(trova(vid) or VIDEO / "assente", "video/mp4")
             elif sezione == "copertina" and ID_VIDEO.fullmatch(vid):
@@ -375,6 +574,57 @@ class Richiesta(BaseHTTPRequestHandler):
             self.close_connection = True  # la TV ha chiuso o ha saltato avanti nel video
 
     do_HEAD = do_GET
+
+    def do_POST(self):
+        try:
+            origine = self.headers.get("Origin")
+            if (not ipaddress.ip_address(self.client_address[0]).is_private
+                    or origine and urllib.parse.urlsplit(origine).netloc != self.headers.get("Host")):
+                self.close_connection = True
+                return self.testo("Richiesta rifiutata", 403)  # niente comandi da altri siti
+            lunghezza = self.headers.get("Content-Length", "0")
+            if not lunghezza.isdecimal() or int(lunghezza) > 1000:
+                self.close_connection = True
+                return self.testo("Richiesta non valida", 400)
+            dati = dict(urllib.parse.parse_qsl(self.rfile.read(int(lunghezza)).decode(errors="replace")))
+            if self.path == "/tv/trasmetti" and ID_VIDEO.fullmatch(dati.get("vid", "")):
+                trasmetti(dati["vid"], "completo" in dati)
+            elif self.path == "/tv/comando" and dati.get("azione") in ("pausa", "riprendi", "ferma"):
+                comanda(dati["azione"])
+            else:
+                return self.testo("Richiesta non valida", 400)
+            self.vai("/tv")
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+
+    def vai(self, dove):
+        self.testate(303, "text/html; charset=utf-8", 0, Location=dove)
+
+    def flusso(self, t):
+        """Il file .ts mentre cresce: niente lunghezza, la connessione si chiude alla fine."""
+        if t.finito:
+            return self.file(t.file, "video/mpeg")
+        print(self.client_address[0], self.command, self.path, self.headers.get("Range"),
+              self.headers.get("User-Agent"), flush=True)
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "video/mpeg")
+        self.send_header("Connection", "close")
+        self.send_header("transferMode.dlna.org", "Streaming")
+        self.send_header("contentFeatures.dlna.org", tv.CARATTERISTICHE["video/mpeg"])
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(t.file, "rb") as f:
+            while not t.fermata:
+                finito = t.finito  # letto prima di f.read: così l'ultimo pezzo non si perde
+                blocco = f.read(65536)
+                if blocco:
+                    self.wfile.write(blocco)
+                elif finito:
+                    break
+                else:
+                    time.sleep(0.2)
 
     def testate(self, codice, tipo, lunghezza, **altre):
         self.send_response(codice)
@@ -417,6 +667,9 @@ class Richiesta(BaseHTTPRequestHandler):
                       self.headers.get("User-Agent"), flush=True)
             inizio, fine = parte or (0, totale - 1)
             altre = {"Accept_Ranges": "bytes"}
+            if tipo in tv.CARATTERISTICHE:
+                altre.update({"transferMode.dlna.org": "Streaming",
+                              "contentFeatures.dlna.org": tv.CARATTERISTICHE[tipo]})
             if parte:
                 altre["Content_Range"] = "bytes %d-%d/%d" % (inizio, fine, totale)
             self.testate(206 if parte else 200, tipo, fine - inizio + 1, **altre)
