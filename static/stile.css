@@ -31,6 +31,12 @@ button { cursor: pointer; border: 0; -webkit-appearance: none; }
 .verde { background: #6cc57a; color: #0c2a31; }
 .fatto { background: #14424b; color: #bfe8c6; }
 .rosso { background: #c6382f; color: #ffffff; }
+.blu { background: #2f6fd0; color: #ffffff; }
+.segna { background: #2b626d; }
+.nastro { display: inline-block; width: 0; height: 11px; border-style: solid; border-color: #ffffff #ffffff transparent #ffffff; border-width: 3px 7px 7px 7px; vertical-align: -4px; }
+.segnato { background: #0d3139; }
+.segnato .nastro { border-color: #f6bd27 #f6bd27 transparent #f6bd27; }
+.spazio { margin: 0 0 28px 0; }
 .link { background: none; padding: 0; color: #ffffff; text-decoration: underline; }
 
 /* home */
@@ -76,16 +82,21 @@ button { cursor: pointer; border: 0; -webkit-appearance: none; }
 .salta { width: 0; height: 26px; border-right: 6px solid #ffffff; position: relative; left: 12px; }
 .salta span { position: absolute; right: 2px; top: 0; width: 0; height: 0; border-style: solid; border-color: transparent transparent transparent #ffffff; border-width: 13px 0 13px 22px; }
 .dopo { color: #c3d8d6; font-size: 17px; line-height: 23px; height: 46px; overflow: hidden; text-align: center; }
+.modi { text-align: center; margin-top: 14px; }
+.modi .tasto, .piano-b .tasto { font-size: 17px; margin: 0; }
+.piano-b .tasto { margin-bottom: 14px; }
+.acceso { background: #6cc57a; color: #0c2a31; }
 .piano-b { text-align: center; margin-top: 16px; font-size: 16px; }
 .piano-b button { font-size: 16px; }
 .accanto { margin-left: 414px; }
 .accanto h2 { margin-top: 0; }
 #coda { margin-bottom: 34px; }
-.riga { position: relative; min-height: 68px; padding: 0 124px 0 136px; margin-bottom: 12px; }
+.riga { position: relative; min-height: 68px; padding: 0 184px 0 136px; margin-bottom: 12px; }
 .riga img { position: absolute; left: 0; top: 0; width: 120px; height: 68px; background: #0d3139; }
 .riga .nome { margin: 0; height: auto; max-height: 50px; }
 .riga .canale { margin: 0; }
 .riga form { position: absolute; right: 0; top: 10px; }
+.riga form + form { right: 88px; }
 .riga .tasto { font-size: 17px; margin: 0; }
 .accanto .scheda { width: 218px; }
 .accanto .scheda img { width: 218px; height: 123px; }
@@ -102,9 +113,11 @@ video { display: block; width: 100%; max-width: 960px; height: 540px; background
   .testata a.voce { margin-right: 22px; }
   .chiave { width: 66px; height: 66px; margin: 0 3px; }
   .chiave.giallo { width: 108px; height: 108px; }
-  .riga { padding: 0 86px 0 108px; min-height: 54px; }
+  .riga { padding: 0 86px 0 108px; min-height: 92px; }
   .riga img { width: 96px; height: 54px; }
-  .riga form { top: 6px; }
+  .riga form { top: 0; }
+  .riga form + form { right: 0; top: 46px; }
+  .testata a.voce { margin-right: 18px; }
   .ora { font-size: 96px; letter-spacing: -3px; }
   .data { font-size: 24px; }
   .meteo { font-size: 20px; }
@@ -115,5 +128,6 @@ video { display: block; width: 100%; max-width: 960px; height: 540px; background
   .scheda .foto { position: absolute; left: 0; top: 0; }
   .scheda img, .accanto .scheda img { width: 144px; height: 81px; }
   .nome { margin-top: 0; }
+  .scheda .segna { position: absolute; left: 0; top: 89px; margin: 0; }
   video { height: auto; }
 }

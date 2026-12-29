@@ -36,7 +36,17 @@ Se fermi un video a metà con il telecomando vero della TV, la coda aspetta: pre
 - La TV deve essere accesa. La prima volta può chiedere di autorizzare il PC: scegli *Consenti*.
 - In tempo reale non si può saltare avanti nel video; con "Scarica prima tutto il video" sì.
 - Il primo video in coda viene preparato in anticipo: quando accanto c'è scritto "Pronto" parte quasi subito.
-- La coda si svuota se il server si riavvia.
+- Il video successivo viene mandato un attimo prima che finisca quello in corso, così la TV non ripassa dai canali.
+- Un video in coda non disponibile viene saltato.
+
+### Playlist, preferiti e riproduzione continua
+
+- **Playlist:** incolla il link in Cerca (dev'essere pubblica o "non in elenco"), poi *Guarda tutta*, *+ Coda tutta* o *Salva in libreria*. Al massimo 200 video.
+- **Preferiti:** il segnalibro su ogni video. Li ritrovi in **Libreria**, con le playlist salvate e i video visti di recente.
+- **Riproduzione continua:** a coda vuota parte il primo dei prossimi video. Si accende e si spegne dal telecomando.
+- **Coda:** *Prima* porta un video in cima.
+
+Tutto questo, coda compresa, resta anche dopo un riavvio, in `~/.local/share/freesting/libreria.json`.
 
 ### La schermata d'attesa
 
@@ -91,7 +101,7 @@ Non c'è password: chi è sulla tua rete può usarlo. Non aprire la porta sul ro
 ```bash
 systemctl --user disable --now freesting freesting-dlna
 rm ~/.config/systemd/user/freesting*.service
-rm -r ~/.cache/freesting
+rm -r ~/.cache/freesting ~/.local/share/freesting
 sudo rm -f /etc/systemd/logind.conf.d/{freesting,pannello-tv}.conf
 sudo ufw status numbered   # poi: sudo ufw delete NUMERO
 ```

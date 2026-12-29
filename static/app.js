@@ -38,6 +38,11 @@
     $('segno-centrale').className = 'segno ' + (s.suona ? 'pausa' : 'play');
     testo('nome-centrale', s.suona ? 'Pausa' : 'Riproduci');
     $('piano-b').style.display = s.vid ? 'block' : 'none';
+    testo('continua-si', s.continua ? 'sì' : 'no');
+    $('continua').className = 'tasto subito' + (s.continua ? ' acceso' : '');
+    testo('preferito-si', s.preferito ? 'Nei preferiti' : 'Salva nei preferiti');
+    $('preferito').className = 'tasto segna subito' + (s.preferito ? ' segnato' : '');
+    $('piano-b').vid.value = s.vid;
     lista('coda', s.coda);
     lista('simili', s.simili);
   }
@@ -52,6 +57,8 @@
     if (n.form.vid) corpo += '&vid=' + encodeURIComponent(n.form.vid.value);
     chiedi('POST', '/tv', corpo, function (risposta) {
       if (risposta && n.value == 'coda') { n.innerHTML = 'In coda'; n.className = 'tasto fatto'; }
+      if (risposta && n.value == 'preferito' && n.id != 'preferito')
+        n.className = 'tasto segna subito' + (/segnato/.test(n.className) ? '' : ' segnato');
       mostra(risposta);
     });
     return false;

@@ -105,23 +105,24 @@ def indirizzo_locale(tv):
         return s.getsockname()[0]
 
 
-def riproduci(tv, url, titolo, tipo):
+def riproduci(tv, url, titolo, tipo, ferma_prima):
     scheda = ('<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
               'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
               '<item id="1" parentID="0" restricted="1"><dc:title>%s</dc:title>'
               '<upnp:class>object.item.%s</upnp:class><res protocolInfo="http-get:*:%s:%s">%s</res></item></DIDL-Lite>'
               % (escape(titolo), "imageItem.photo" if tipo == "image/jpeg" else "videoItem", tipo, CARATTERISTICHE[tipo], escape(url)))
-    try:
-        comando(tv, "Stop")
-    except ErroreTV:
-        pass  # era già ferma
+    if ferma_prima:  # fa tornare la TV al canale: da evitare quando si sostituisce un nostro video
+        try:
+            comando(tv, "Stop")
+        except ErroreTV:
+            pass  # era già ferma
     # attesa lunga: la prima volta la TV può chiedere di autorizzare il PC
     comando(tv, "SetAVTransportURI", 60, CurrentURI=url, CurrentURIMetaData=scheda)
     comando(tv, "Play", 30, Speed="1")
 
 
-def stato(tv):
-    return comando(tv, "GetTransportInfo").get("CurrentTransportState", "")
+def stato(tv, attesa=10):
+    return comando(tv, "GetTransportInfo", attesa).get("CurrentTransportState", "")
 
 
 def posizione(tv):

@@ -21,6 +21,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import libreria
 import tv
 
 QUI = Path(__file__).resolve().parent
@@ -41,18 +42,56 @@ meteo = "Meteo in caricamento..."
 lavori = {}          # id video -> testo di avanzamento, oppure ("errore", testo)
 schede = {}          # id video -> {"title", "channel", "duration"}, dalle ricerche fatte
 simili = {}          # id video -> id dei video suggeriti (None = li sto cercando)
-coda = []            # id dei prossimi video; shortcut: solo in memoria, si svuota al riavvio
-cronologia = []      # id già trasmessi: non vanno suggeriti di nuovo
-lavori_lock = threading.RLock()  # protegge lavori, trasmissione, coda e cronologia
+coda = []            # id dei prossimi video
+cronologia = []      # id già trasmessi, l'ultimo in fondo
+preferiti = []       # id salvati, l'ultimo in fondo
+playlist = {}        # id playlist -> {"titolo", "video"}, quelle aperte o salvate
+salvate = []         # id delle playlist salvate
+continua = True      # a coda vuota parte il primo suggerito
+lavori_lock = threading.RLock()  # protegge lavori, trasmissione, coda e tutta la libreria
 un_download = threading.Lock()   # con 2 GB di RAM ne basta uno alla volta
 ultimo_aggiornamento = 0.0
 trasmissione = None  # la Trasmissione in corso verso la TV
 precaricato = None   # il Flusso del primo video in coda, preparato in anticipo
 schermata = None     # {"tv", "testi", "file"} se sulla TV c'è la schermata d'attesa
+flussi = {}          # nome del file -> Flusso, quelli che la TV può chiedere
+in_onda = None       # percorso di ciò che la TV sta mostrando per conto nostro
+serve_stop = False   # True se si scopre che questa TV non accetta un video sopra l'altro
+richieste = {}       # percorso -> Event, segnalato quando la TV lo chiede davvero
+tv_nota = None       # indirizzo dei comandi della TV, trovato l'ultima volta
+falliti = set()      # video che non si è riusciti a preparare: si saltano finché c'è altro
+errori_di_fila = 0   # video non riusciti uno dopo l'altro
 avviso = ""          # esito dell'ultima richiesta di schermata, per il telecomando
 tv_lock = threading.Lock()  # un comando "riproduci" alla volta: la schermata non deve coprire un video
 
+ID_PLAYLIST = re.compile(r"[A-Za-z0-9_-]{10,64}")
+LINK_PLAYLIST = re.compile(r"youtube\.com/\S*[?&]list=([A-Za-z0-9_-]{10,64})")
+
 e = html.escape
+
+
+# ---------- libreria ----------
+
+def carica_libreria():
+    global continua
+    d = libreria.carica()
+    for lista, nome in ((coda, "coda"), (cronologia, "cronologia"), (preferiti, "preferiti")):
+        lista[:] = [v for v in d.get(nome, []) if ID_VIDEO.fullmatch(v)]
+    salvate[:] = [p for p in d.get("playlist", {}) if ID_PLAYLIST.fullmatch(p)]
+    playlist.update({p: d["playlist"][p] for p in salvate})
+    schede.update(d.get("schede", {}))
+    continua = d.get("continua", True)
+
+
+def salva_libreria():
+    with lavori_lock:
+        usati = {*coda, *cronologia, *preferiti, *(v for p in salvate for v in playlist[p]["video"])}
+        try:
+            libreria.salva({"coda": coda, "cronologia": cronologia, "preferiti": preferiti, "continua": continua,
+                            "playlist": {p: playlist[p] for p in salvate},
+                            "schede": {v: schede[v] for v in usati if v in schede}})
+        except OSError as err:
+            print("libreria non salvata:", err, file=sys.stderr, flush=True)
 
 
 # ---------- informazioni ----------
@@ -146,16 +185,38 @@ def ytdlp(*argomenti):
     return [sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-warnings", *js, *argomenti]
 
 
-def elenca(indirizzo):
-    """Fino a 16 video di una ricerca o di una playlist."""
-    r = subprocess.run(ytdlp("--flat-playlist", "--playlist-items", "1:16", "-J", indirizzo),
+def leggi_elenco(indirizzo, quanti=16):
+    """(titolo, id dei video) di una ricerca o di una playlist."""
+    r = subprocess.run(ytdlp("--flat-playlist", "--playlist-items", "1:%d" % quanti, "-J", indirizzo),
                        capture_output=True, text=True, timeout=90)
     if r.returncode:
         raise RuntimeError(r.stderr.strip()[-300:] or "YouTube non risponde")
-    video = [v for v in json.loads(r.stdout).get("entries") or [] if ID_VIDEO.fullmatch(v.get("id") or "")]
+    dati = json.loads(r.stdout)
+    video = [v for v in dati.get("entries") or [] if ID_VIDEO.fullmatch(v.get("id") or "")
+             and v.get("title") not in ("[Private video]", "[Deleted video]")]
     for v in video:
         schede[v["id"]] = {c: v.get(c) for c in ("title", "channel", "duration")}
-    return [v["id"] for v in video]
+    return dati.get("title") or "", list(dict.fromkeys(v["id"] for v in video))
+
+
+def elenca(indirizzo):
+    return leggi_elenco(indirizzo)[1]
+
+
+def apri_playlist(lista):
+    """Rilegge la playlist da YouTube; se non risponde usa la copia che abbiamo."""
+    try:
+        titolo, video = leggi_elenco("https://www.youtube.com/playlist?list=" + lista, 200)
+        if not video:
+            raise RuntimeError("Playlist vuota o privata")
+        with lavori_lock:
+            playlist[lista] = {"titolo": titolo or "Playlist", "video": video}
+    except Exception:
+        if lista not in playlist:
+            raise
+    if lista in salvate:
+        salva_libreria()
+    return playlist[lista]
 
 
 def titolo_di(vid):
@@ -274,6 +335,7 @@ class Flusso:
         self.pronto = threading.Event()  # si può iniziare a guardare, oppure c'è un errore
         self.processi = []
         self.lucchetto = threading.Lock()
+        flussi[self.file.name] = self
 
     def avvia_processo(self, comando, **opzioni):
         with self.lucchetto:
@@ -289,6 +351,7 @@ class Flusso:
             for p in self.processi:
                 if p.poll() is None:
                     p.kill()
+        flussi.pop(self.file.name, None)
         self.file.unlink(missing_ok=True)
 
     def leggi_info(self):
@@ -363,21 +426,19 @@ class Trasmissione:
         self.testo, self.errore, self.tv = "Preparo...", False, None
         self.stato_tv, self.posizione = "", 0
         self.flusso = None
-        self.fermata = False
+        self.fermata = self.inviata = False
 
     def chiudi(self):
+        """Il flusso che la TV sta leggendo resta aperto finché non c'è altro da mostrare."""
         self.fermata = True
-        if self.flusso:
+        if self.flusso and in_onda != "/diretta/" + self.flusso.file.name:
             self.flusso.chiudi()
 
     def aspetta_flusso(self):
-        global precaricato
         with lavori_lock:
             if self.fermata:
                 raise InterruptedError
-            if precaricato and precaricato.vid == self.vid and not precaricato.errore:
-                self.flusso, precaricato = precaricato, None
-            else:
+            if not self.flusso:
                 self.flusso = Flusso(self.vid)
                 threading.Thread(target=self.flusso.prepara, daemon=True).start()
         while not self.flusso.pronto.wait(0.3):
@@ -393,11 +454,14 @@ class Trasmissione:
         return not (self.fermata or self.errore or self.stato_tv == "FINITO")
 
     def sorveglia(self):
-        """Segue la riproduzione e, quando il video finisce, passa al prossimo in coda."""
-        partito, visto, fermo, assente, la_tv_dice = False, 0.0, 0, 0, False
+        """Segue la riproduzione. Un attimo prima della fine manda già il prossimo video,
+        così la TV non chiude il lettore e non ripassa dai canali."""
+        global in_onda
+        partito, visto, fermo, assente, la_tv_dice, finito = False, 0.0, 0, 0, False, False
         ultimo = time.monotonic()
         while not self.fermata and assente < 60:
-            time.sleep(2)
+            manca = self.durata - self.posizione if self.durata else 999
+            time.sleep(0.5 if partito and manca < 15 else 2)
             try:
                 stato = tv.stato(self.tv)
                 posizione = tv.posizione(self.tv) if stato in ("PLAYING", "PAUSED_PLAYBACK") else 0
@@ -410,27 +474,41 @@ class Trasmissione:
                 partito, fermo = True, 0
                 visto += adesso - ultimo
             ultimo = adesso
+            if not la_tv_dice and posizione > max(5, self.durata / 2):
+                posizione = 0  # subito dopo il cambio la TV può riportare ancora il tempo del video di prima
             la_tv_dice = la_tv_dice or posizione > 0
             if posizione or not la_tv_dice:  # certe TV non riportano la posizione: conto io
                 self.posizione = posizione or int(visto)
             self.stato_tv = stato
+            alla_fine = not self.durata or self.posizione >= self.durata - 20
+            if la_tv_dice and stato == "PLAYING" and self.durata and self.posizione >= self.durata - 1:
+                finito = True
+                break
             if partito and stato in ("STOPPED", "NO_MEDIA_PRESENT"):
                 fermo += 1
-                if fermo == 2:  # due letture di fila: non è un'incertezza della TV
+                if fermo == 2 or self.durata and alla_fine:  # a metà video: due letture, può essere un'incertezza
+                    finito = alla_fine
                     break
         if self.fermata:
             return
         self.stato_tv = "FINITO"
-        # fermato dalla TV a metà video: la coda aspetta
-        if assente < 60 and (not self.durata or self.posizione >= self.durata - 20):
-            if not prossimo(self):
-                mostra_schermata(self.tv)
+        if not finito:  # fermato dalla TV, o TV spenta: la coda aspetta
+            in_onda = None
+            return
+        if not prossimo(self):
+            mostra_schermata(self.tv)
+        else:
+            nuova = trasmissione
+            time.sleep(0.5)
+            if not nuova.inviata and not (nuova.flusso and nuova.flusso.pronto.is_set()) and not trova(nuova.vid):
+                mostra_schermata(self.tv, in_arrivo=nuova)
 
     def esegui(self):
+        global errori_di_fila, tv_nota
         try:
             self.titolo = titolo_di(self.vid)
             self.testo = "Cerco la TV..."
-            self.tv = tv.trova_tv()
+            self.tv = cerca_tv()
             if self.completo and not trova(self.vid):
                 self.testo = "Scarico tutto il video..."
                 lavora(self.vid)
@@ -443,22 +521,32 @@ class Trasmissione:
                 percorso, tipo = "/file/%s.mp4" % self.vid, "video/mp4"
             else:
                 self.aspetta_flusso()
-                percorso, tipo = "/diretta/%s.ts" % self.vid, "video/mpeg"
+                percorso, tipo = "/diretta/" + self.flusso.file.name, "video/mpeg"
             self.testo = "Avvio sulla TV... Se la TV chiede conferma, scegli Consenti."
-            url = "http://%s:%d%s" % (tv.indirizzo_locale(self.tv), config["porta"], percorso)
             with tv_lock:
                 if self.fermata:
                     return
-                tv.riproduci(self.tv, url, self.titolo, tipo)
+                manda(self.tv, percorso, self.titolo, tipo)
+                self.inviata = True
             self.testo = ""
+            errori_di_fila = 0
             threading.Thread(target=cerca_simili, args=(self.vid, self.titolo), daemon=True).start()
             self.sorveglia()
         except InterruptedError:
             pass
+        except (tv.ErroreTV, OSError) as err:
+            print("trasmissione:", repr(err), file=sys.stderr, flush=True)
+            tv_nota = None
+            self.testo, self.errore = str(err), True
+            self.chiudi()
         except Exception as err:
             print("trasmissione:", repr(err), file=sys.stderr, flush=True)
-            self.chiudi()
             self.testo, self.errore = str(err), True
+            self.chiudi()
+            errori_di_fila += 1
+            # un video non disponibile non deve fermare la coda
+            if not (errori_di_fila < 4 and prossimo(self)) and in_onda:
+                mostra_schermata(self.tv)
 
     def descrizione(self):
         return self.testo or {
@@ -467,24 +555,68 @@ class Trasmissione:
             "FINITO": "Finito", "ASSENTE": "La TV non risponde"}.get(self.stato_tv, self.stato_tv)
 
 
+def cerca_tv():
+    """La TV dell'ultima volta, se risponde ancora; altrimenti la cerca sulla rete."""
+    global tv_nota
+    if tv_nota:
+        try:
+            tv.stato(tv_nota, 3)
+            return tv_nota
+        except (OSError, tv.ErroreTV):
+            pass
+    tv_nota = tv.trova_tv()
+    return tv_nota
+
+
+def manda(indirizzo_tv, percorso, titolo, tipo):
+    """Mostra qualcosa sulla TV, se possibile senza passare dallo Stop. Va chiamata con tv_lock."""
+    global in_onda, serve_stop
+    url = "http://%s:%d%s" % (tv.indirizzo_locale(indirizzo_tv), config["porta"], percorso)
+    chiesto = richieste[percorso] = threading.Event()
+    diretto = in_onda and not serve_stop
+    if diretto:
+        try:
+            tv.riproduci(indirizzo_tv, url, titolo, tipo, False)
+            diretto = chiesto.wait(8)
+        except tv.ErroreTV:
+            diretto = False
+        if not diretto:
+            print("Questa TV vuole uno Stop tra un video e l'altro", flush=True)
+            serve_stop = True
+    if not diretto:
+        tv.riproduci(indirizzo_tv, url, titolo, tipo, True)
+    in_onda = percorso
+    for vecchio in [p for p in richieste if p != percorso]:
+        del richieste[vecchio]
+    with lavori_lock:  # ora il video di prima non serve più
+        tieni = (precaricato, trasmissione and trasmissione.flusso)
+        for f in [f for n, f in flussi.items() if "/diretta/" + n != percorso and f not in tieni]:
+            f.chiudi()
+
+
+def da_preparare():
+    """Il video che partirà dopo questo, se già si sa."""
+    consigli = suggeriti() if continua and trasmissione and trasmissione.attiva() else []
+    return next((v for v in coda + consigli if v not in falliti), None)
+
+
 def precarica():
-    """Tiene pronto il primo video in coda, senza rubare risorse a quello che sta partendo."""
+    """Tiene pronto il prossimo video, senza rubare risorse a quello che sta partendo."""
     global precaricato
-    falliti = set()  # se non va, si riprova solo quando tocca a lui
     while True:
         time.sleep(1)
         with lavori_lock:
-            t, vid = trasmissione, coda[0] if coda else None
-            if precaricato and precaricato.vid != vid:
+            t = trasmissione
+            if t and t.attiva() and (
+                    t.testo or simili.get(t.vid) is None or t.flusso and not t.flusso.finito):
+                continue
+            vid = da_preparare()
+            if precaricato and (precaricato.vid != vid or precaricato.errore):
+                if precaricato.errore:
+                    falliti.add(precaricato.vid)
                 precaricato.chiudi()
                 precaricato = None
-            if precaricato and precaricato.errore:
-                falliti.add(vid)
-                precaricato.chiudi()
-                precaricato = None
-            occupato = t and t.attiva() and (
-                t.testo or simili.get(t.vid) is None or t.flusso and not t.flusso.finito)
-            if vid and not precaricato and not occupato and vid not in falliti and not trova(vid):
+            if vid and not precaricato and not trova(vid):
                 precaricato = Flusso(vid)
                 threading.Thread(target=precaricato.prepara, daemon=True).start()
 
@@ -522,23 +654,35 @@ def disegna_schermata(testi):
     return file
 
 
-def mostra_schermata(indirizzo_tv=None):
-    """Mette sulla TV l'indirizzo per collegarsi. Non copre mai un video in corso."""
-    global schermata, avviso
+def mostra_schermata(indirizzo_tv=None, in_arrivo=None):
+    """Mette sulla TV l'indirizzo per collegarsi. Non copre mai un video in corso;
+    con in_arrivo copre l'attesa di un video che non è ancora pronto."""
+    global schermata, avviso, in_onda
     try:
-        indirizzo_tv = indirizzo_tv or tv.trova_tv()
+        indirizzo_tv = indirizzo_tv or cerca_tv()
         ip = tv.indirizzo_locale(indirizzo_tv)
         with tv_lock:
-            if trasmissione and trasmissione.attiva():
+            t = trasmissione
+            if t and t.attiva() and (t is not in_arrivo or t.inviata):
                 return
             testi = testi_schermata(ip)
+            if in_arrivo:
+                testi.update(data="Tra poco", meteo=in_arrivo.titolo[:70])
             file = disegna_schermata(testi)
-            schermata = {"tv": indirizzo_tv, "testi": testi, "file": file}
-            tv.riproduci(indirizzo_tv, "http://%s/schermata/%s" % (testi["indirizzo"], file.name), "Freesting", "image/jpeg")
+            nuova = schermata = {"tv": indirizzo_tv, "testi": testi, "file": file}
+            manda(indirizzo_tv, "/schermata/" + file.name, "Freesting", "image/jpeg")
+            if in_arrivo and schermata is nuova:
+                schermata = None
             avviso = ""
     except Exception as err:
         print("schermata:", repr(err), file=sys.stderr, flush=True)
         schermata, avviso = None, "Schermata non mostrata: %s" % err
+        if in_onda and not in_arrivo:  # almeno il video fermato non deve andare avanti
+            in_onda = None
+            try:
+                tv.comando(indirizzo_tv, "Stop")
+            except (OSError, tv.ErroreTV):
+                pass
 
 
 def aggiorna_schermata():
@@ -557,57 +701,96 @@ def aggiorna_schermata():
 
 
 def trasmetti(vid, completo=False):
-    global trasmissione, schermata, avviso
+    global trasmissione, schermata, avviso, precaricato
     with lavori_lock:
         schermata, avviso = None, ""
         if trasmissione:
             trasmissione.chiudi()
         if vid in coda:
             coda.remove(vid)
+        if vid in cronologia:
+            cronologia.remove(vid)
+        falliti.discard(vid)
         cronologia.append(vid)
+        del cronologia[:-200]
         trasmissione = Trasmissione(vid, completo)
+        if precaricato and precaricato.vid == vid and not precaricato.errore and not completo:
+            trasmissione.flusso, precaricato = precaricato, None
         threading.Thread(target=trasmissione.esegui, daemon=True).start()
+        salva_libreria()
 
 
 def suggeriti():
     ultimo = trasmissione.vid if trasmissione else None
-    return [v for v in simili.get(ultimo) or [] if v not in coda and v not in cronologia]
+    return [v for v in simili.get(ultimo) or [] if v not in coda and v not in cronologia[-50:]]
 
 
 def prossimo(finito=None):
-    """Passa al prossimo in coda e dice se c'era. Se lo chiede una persona e la coda è vuota, al primo suggerito."""
+    """Passa al prossimo in coda e dice se c'era. A coda vuota passa al primo suggerito
+    se lo chiede una persona o se la riproduzione continua è accesa."""
     with lavori_lock:
         if finito and trasmissione is not finito:
             return True
-        scelta = coda[:1] or (suggeriti()[:1] if not finito else [])
+        candidati = coda + (suggeriti() if continua or not finito else [])
+        scelta = [v for v in candidati if v not in falliti][:1] or coda[:1]
         if scelta:
             trasmetti(scelta[0])
         return bool(scelta)
 
 
-def comanda(azione, vid):
-    global schermata
+def metti_in_coda(video):
+    with lavori_lock:
+        nuovi = [v for v in video if v not in coda]
+        coda.extend(nuovi[:300 - len(coda)])
+
+
+def comanda_lista(azione, vid, lista):
+    """Azioni su coda e libreria: non toccano la TV."""
+    global continua
+    with lavori_lock:
+        if azione == "coda":
+            metti_in_coda([vid])
+        elif azione == "subito" and vid in coda:
+            coda.remove(vid)
+            coda.insert(0, vid)
+        elif azione == "togli" and vid in coda:
+            coda.remove(vid)
+        elif azione == "svuota":
+            coda.clear()
+        elif azione == "preferito":
+            preferiti.remove(vid) if vid in preferiti else preferiti.append(vid)
+        elif azione == "dimentica":
+            cronologia.clear()
+        elif azione == "continua":
+            continua = not continua
+        elif azione == "pl_salva" and lista in playlist:
+            salvate.remove(lista) if lista in salvate else salvate.append(lista)
+        elif azione == "pl_coda" and lista in playlist:
+            metti_in_coda(playlist[lista]["video"])
+        elif azione == "pl_guarda" and lista in playlist:
+            primo, *altri = playlist[lista]["video"]
+            coda[:] = [v for v in coda if v not in altri]
+            coda[:0] = altri
+            trasmetti(primo)
+    if vid and azione in ("coda", "preferito"):
+        titolo_di(vid)  # link incollato: serve il titolo prima di salvare
+    salva_libreria()
+
+
+def comanda_tv(azione, vid):
+    global schermata, in_onda
     t = trasmissione
     if azione in ("ora", "completo"):
         trasmetti(vid, azione == "completo")
-    elif azione == "coda":
-        with lavori_lock:
-            if vid not in coda and len(coda) < 100:
-                coda.append(vid)
-        titolo_di(vid)
     elif azione == "schermata":
         if not (t and t.attiva()):
             threading.Thread(target=mostra_schermata, daemon=True).start()
     elif azione == "ferma" and schermata and not (t and t.attiva()):
-        vecchia, schermata = schermata, None  # secondo "ferma": via anche la schermata
+        vecchia, schermata, in_onda = schermata, None, None  # secondo "ferma": via anche la schermata
         try:
             tv.comando(vecchia["tv"], "Stop")
         except (OSError, tv.ErroreTV) as err:
             print("comando TV:", err, file=sys.stderr, flush=True)
-    elif azione == "togli":
-        with lavori_lock:
-            if vid in coda:
-                coda.remove(vid)
     elif azione == "salta" or azione == "riprendi" and not (t and t.attiva()):
         if azione == "riprendi" and t and not coda:
             trasmetti(t.vid, t.completo)  # niente in coda: rivedi l'ultimo
@@ -617,24 +800,28 @@ def comanda(azione, vid):
         if azione == "ferma":
             t.chiudi()
             t.testo = "Fermato"
-        if t.tv:
+            if t.tv:
+                threading.Thread(target=mostra_schermata, args=(t.tv,), daemon=True).start()
+        elif t.tv:
             try:
-                if azione == "riprendi":
-                    tv.comando(t.tv, "Play", Speed="1")
-                    t.stato_tv = "PLAYING"
-                elif azione == "pausa":
-                    tv.comando(t.tv, "Pause")
-                    t.stato_tv = "PAUSED_PLAYBACK"
-                else:
-                    threading.Thread(target=mostra_schermata, args=(t.tv,), daemon=True).start()
+                tv.comando(t.tv, *(("Play", 10) if azione == "riprendi" else ("Pause", 10)),
+                           **({"Speed": "1"} if azione == "riprendi" else {}))
+                t.stato_tv = "PLAYING" if azione == "riprendi" else "PAUSED_PLAYBACK"
             except (OSError, tv.ErroreTV) as err:
                 print("comando TV:", err, file=sys.stderr, flush=True)
+
+
+SU_TV = ("pausa", "riprendi", "ferma", "salta", "schermata")
+SU_TV_VIDEO = ("ora", "completo")
+SU_LISTE = ("svuota", "dimentica", "continua")
+SU_LISTE_VIDEO = ("coda", "subito", "togli", "preferito")
+SU_PLAYLIST = ("pl_salva", "pl_coda", "pl_guarda")
 
 
 # ---------- pagine ----------
 
 def pagina(titolo, corpo, ricarica=0, qui=""):
-    voci = (("Cerca", "/youtube"), ("Telecomando", "/tv"))
+    voci = (("Cerca", "/youtube"), ("Libreria", "/libreria"), ("Telecomando", "/tv"))
     return """<!DOCTYPE html>
 <html lang="it"><head><meta charset="utf-8"><title>%s</title>%s
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -649,7 +836,7 @@ def pagina(titolo, corpo, ricarica=0, qui=""):
 
 
 def modulo_cerca(testo=""):
-    return """<form class="cerca" action="/youtube" method="get"><label for="q">Cerca su YouTube o incolla un link</label>
+    return """<form class="cerca" action="/youtube" method="get"><label for="q">Cerca su YouTube o incolla il link di un video o di una playlist</label>
 <input id="q" name="q" type="text" value="%s"><button class="tasto giallo" type="submit">Cerca</button></form>""" % e(testo)
 
 
@@ -672,6 +859,12 @@ def tasto(vid, azione, scritta, classe):
             '<button class="%s" name="azione" value="%s">%s</button></form>' % (vid, classe, azione, scritta))
 
 
+def segnalibro(vid):
+    salvato = vid in preferiti
+    return ('<button class="tasto segna subito%s" name="azione" value="preferito" title="Preferito"><span class="nastro"></span>'
+            '<span class="nascosto">Salva o togli dai preferiti</span></button>' % (" segnato" if salvato else ""))
+
+
 def html_schede(ids):
     pezzi = []
     for vid in ids:
@@ -681,10 +874,10 @@ def html_schede(ids):
 <a class="nome" href="/video/%s">%s</a><span class="canale">%s</span>
 <form action="/tv" method="post"><input type="hidden" name="vid" value="%s">
 <button class="tasto giallo" name="azione" value="ora">Guarda</button>
-<button class="tasto %s" name="azione" value="coda">%s</button></form></div>""" % (
+<button class="tasto %s" name="azione" value="coda">%s</button>%s</form></div>""" % (
             vid, vid, '<span class="durata">%s</span>' % durata(v["duration"]) if v.get("duration") else "",
             vid, e(v.get("title") or "Video"), e(v.get("channel") or ""), vid,
-            "fatto" if in_coda else "verde subito", "In coda" if in_coda else "+ Coda"))
+            "fatto" if in_coda else "verde subito", "In coda" if in_coda else "+ Coda", segnalibro(vid)))
     return " ".join(pezzi)
 
 
@@ -698,16 +891,45 @@ def pagina_youtube(testo):
     return pagina(testo or "Cerca", corpo, qui="/youtube")
 
 
-def pagina_scelta(vid):
+def pagina_scelta(vid, lista):
     titolo = titolo_di(vid)
     return pagina(titolo, """<p><img src="/copertina/%s.jpg" alt="" width="320" height="180"></p><h1>%s</h1>
-%s%s<p><a class="tasto" href="/video/%s?qui=1">Guarda su questo schermo</a></p>""" % (
+%s%s<p><a class="tasto" href="/video/%s?qui=1">Guarda su questo schermo</a>%s</p>""" % (
         vid, e(titolo), tasto(vid, "ora", "Guarda sulla TV", "tasto giallo"),
-        tasto(vid, "coda", "+ Coda", "tasto verde subito"), vid))
+        tasto(vid, "coda", "+ Coda", "tasto verde subito"), vid,
+        ' <a class="tasto" href="/playlist/%s">Apri tutta la playlist</a>' % lista if lista else ""))
+
+
+def pagina_playlist(lista):
+    try:
+        p = apri_playlist(lista)
+    except Exception as err:
+        return pagina("Playlist", '<h1>Playlist non disponibile</h1><p class="errore">%s</p>'
+                                  "<p>Controlla che non sia privata.</p>" % e(str(err)))
+    tasti = "".join('<button class="tasto %s" name="azione" value="%s">%s</button>' % c for c in (
+        ("giallo", "pl_guarda", "Guarda tutta"), ("verde", "pl_coda", "+ Coda tutta"),
+        ("", "pl_salva", "Togli dalla libreria" if lista in salvate else "Salva in libreria")))
+    return pagina(p["titolo"], '<h1>%s</h1><p>%d video</p><form class="spazio" action="/tv" method="post">'
+                  '<input type="hidden" name="lista" value="%s">%s</form>%s' % (
+                      e(p["titolo"]), len(p["video"]), lista, tasti, html_schede(p["video"])))
+
+
+def pagina_libreria():
+    elenco = "".join('<a class="tasto" href="/playlist/%s">%s (%d)</a>' % (
+        p, e(playlist[p]["titolo"]), len(playlist[p]["video"])) for p in reversed(salvate))
+    visti = html_schede(cronologia[:-41:-1])
+    return pagina("Libreria", """<h1>Preferiti</h1>%s<h2>Playlist</h2>%s<h2>Visti di recente</h2>%s""" % (
+        html_schede(preferiti[::-1]) or "<p>Premi il segnalibro su un video per ritrovarlo qui.</p>",
+        elenco or "<p>Incolla il link di una playlist in Cerca, poi salvala.</p>",
+        visti + '<form action="/tv" method="post"><button class="tasto rosso" name="azione" value="dimentica">'
+                "Cancella la cronologia</button></form>" if visti else "<p>Qui compaiono i video mandati alla TV.</p>"),
+        qui="/libreria")
 
 
 def preparazione(vid):
     p = precaricato
+    if vid in falliti:
+        return "Non disponibile"
     if trova(vid) or p and p.vid == vid and p.pronto.is_set() and not p.errore:
         return "Pronto"
     return "In preparazione..." if p and p.vid == vid else ""
@@ -718,13 +940,19 @@ def stato_telecomando():
     t = trasmissione
     with lavori_lock:
         in_coda, consigli = list(coda), suggeriti()[:9]
-    dopo = (in_coda or consigli)[:1]
+        dopo = [v for v in in_coda + (consigli if continua else []) if v not in falliti][:1]
     if in_coda:
         html_coda = "".join('<div class="riga"><img src="/copertina/%s.jpg" alt=""><span class="nome">%s</span><span class="canale">%s</span>%s</div>' % (
             v, e((schede.get(v) or {}).get("title") or "Video"), preparazione(v),
-            tasto(v, "togli", "Togli", "tasto rosso subito")) for v in in_coda)
+            tasto(v, "togli", "Togli", "tasto rosso subito")
+            + (tasto(v, "subito", "Prima", "tasto blu subito") if n else "")) for n, v in enumerate(in_coda))
+        if len(in_coda) > 1:
+            html_coda += ('<form action="/tv" method="post"><button class="tasto subito" name="azione" value="svuota">'
+                          "Svuota la coda (%d)</button></form>" % len(in_coda))
     else:
-        html_coda = '<p>La coda è vuota. Premi "+ Coda" su un video e partirà alla fine di questo.</p>'
+        html_coda = '<p>La coda è vuota. %s</p>' % (
+            "Alla fine parte il primo dei prossimi video." if continua else
+            'Premi "+ Coda" su un video e partirà alla fine di questo.')
     if consigli:
         html_simili = html_schede(consigli)
     elif t and t.attiva() and simili.get(t.vid, None) is None:
@@ -750,6 +978,8 @@ def stato_telecomando():
         "percento": min(100, 100 * t.posizione // t.durata) if t and t.durata else 0,
         "dopo": "Dopo: " + e((schede.get(dopo[0]) or {}).get("title") or "Video") if dopo else "",
         "coda": html_coda,
+        "continua": continua,
+        "preferito": bool(t and t.vid in preferiti),
         "simili": html_simili,
     }
 
@@ -767,14 +997,19 @@ def pagina_tv():
 <button class="chiave blu subito" name="azione" value="salta" title="Prossimo video"><span class="segno salta"><span></span></span><span class="nascosto">Prossimo video</span></button>
 </form>
 <div id="dopo" class="dopo">%s</div>
-<form id="piano-b" class="piano-b" action="/tv" method="post"%s>Non parte?
+<form class="modi" action="/tv" method="post">
+<button id="continua" class="tasto subito%s" name="azione" value="continua">Riproduzione continua: <span id="continua-si">%s</span></button></form>
+<form id="piano-b" class="piano-b" action="/tv" method="post"%s><input type="hidden" name="vid" value="%s">
+<button id="preferito" class="tasto segna subito%s" name="azione" value="preferito"><span class="nastro"></span> <span id="preferito-si">%s</span></button><br>Non parte?
 <button class="link subito" name="azione" value="completo">Scarica prima tutto il video</button></form>
 </div>
 <div class="accanto"><h2>In coda</h2><div id="coda">%s</div><h2>Prossimi video</h2><div id="simili">%s</div></div>
 <div class="fine"></div>""" % (
         " guasto" if s["errore"] else "", s["titolo"], s["stato"], s["percento"], s["tempo"],
         "pausa" if s["suona"] else "riprendi", nome, "pausa" if s["suona"] else "play", nome,
-        s["dopo"], "" if s["vid"] else ' style="display: none"', s["coda"], s["simili"]), qui="/tv")
+        s["dopo"], " acceso" if s["continua"] else "", "sì" if s["continua"] else "no",
+        "" if s["vid"] else ' style="display: none"', s["vid"],
+        " segnato" if s["preferito"] else "", "Nei preferiti" if s["preferito"] else "Salva nei preferiti", s["coda"], s["simili"]), qui="/tv")
 
 
 def pagina_video(vid, riprova, agente):
@@ -859,23 +1094,33 @@ class Richiesta(BaseHTTPRequestHandler):
             sezione, _, resto = url.path.lstrip("/").partition("/")
             agente = self.headers.get("User-Agent", "?")
             vid = resto.rsplit(".", 1)[0]
+            if self.command == "GET" and url.path in richieste:
+                richieste[url.path].set()
             if url.path == "/":
                 self.testo(pagina_home())
             elif url.path == "/stato":
                 self.testo(html_stato())
             elif url.path == "/youtube":
                 testo = q.get("q", [""])[0].strip()[:200]
-                link = LINK_YOUTUBE.search(testo)
+                link, lista = LINK_YOUTUBE.search(testo), LINK_PLAYLIST.search(testo)
+                if lista and lista.group(1).startswith("RD"):
+                    lista = None  # "mix" creato al volo da YouTube: conta solo il video
                 if link:
-                    self.vai("/video/" + link.group(1))
+                    self.vai("/video/" + link.group(1) + ("?lista=" + lista.group(1) if lista else ""))
+                elif lista:
+                    self.vai("/playlist/" + lista.group(1))
                 else:
                     self.testo(pagina_youtube(testo))
+            elif url.path == "/libreria":
+                self.testo(pagina_libreria())
+            elif sezione == "playlist" and ID_PLAYLIST.fullmatch(resto):
+                self.testo(pagina_playlist(resto))
             elif url.path == "/tv":
                 self.testo(pagina_tv())
             elif url.path == "/tv/stato":
                 self.json(stato_telecomando())
-            elif sezione == "diretta" and trasmissione and vid == trasmissione.vid:
-                self.flusso(trasmissione)
+            elif sezione == "diretta" and resto in flussi:
+                self.flusso(flussi[resto])
             elif sezione == "schermata" and schermata and resto == schermata["file"].name:
                 self.file(schermata["file"], "image/jpeg")
             elif url.path == "/prova":
@@ -891,7 +1136,8 @@ class Richiesta(BaseHTTPRequestHandler):
             elif url.path == "/lettore.swf":
                 self.file(QUI / "static/lettore.swf", "application/x-shockwave-flash")
             elif sezione == "video" and ID_VIDEO.fullmatch(vid):
-                self.testo(pagina_video(vid, "riprova" in q, agente) if "qui" in q else pagina_scelta(vid))
+                self.testo(pagina_video(vid, "riprova" in q, agente) if "qui" in q else
+                           pagina_scelta(vid, next(filter(ID_PLAYLIST.fullmatch, q.get("lista", [])), "")))
             elif sezione == "file" and ID_VIDEO.fullmatch(vid):
                 self.file(trova(vid) or VIDEO / "assente", "video/mp4")
             elif sezione == "copertina" and ID_VIDEO.fullmatch(vid):
@@ -915,18 +1161,19 @@ class Richiesta(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return self.testo("Richiesta non valida", 400)
             dati = dict(urllib.parse.parse_qsl(self.rfile.read(int(lunghezza)).decode(errors="replace")))
-            azione, vid = dati.get("azione"), dati.get("vid", "")
-            if azione == "completo" and not vid and trasmissione:
-                vid = trasmissione.vid
-            if self.path != "/tv" or not (
-                    azione in ("pausa", "riprendi", "ferma", "salta", "schermata")
-                    or azione in ("ora", "completo", "coda", "togli") and ID_VIDEO.fullmatch(vid)):
+            azione, vid, lista = dati.get("azione"), dati.get("vid", ""), dati.get("lista", "")
+            video_valido = ID_VIDEO.fullmatch(vid)
+            if self.path == "/tv" and (azione in SU_TV or azione in SU_TV_VIDEO and video_valido):
+                comanda_tv(azione, vid)
+            elif self.path == "/tv" and (azione in SU_LISTE or azione in SU_LISTE_VIDEO and video_valido
+                                         or azione in SU_PLAYLIST and ID_PLAYLIST.fullmatch(lista)):
+                comanda_lista(azione, vid, lista)
+            else:
                 return self.testo("Richiesta non valida", 400)
-            comanda(azione, vid)
             if "xhr" in dati:
                 self.json(stato_telecomando())
             else:
-                self.vai("/tv")
+                self.vai({"pl_salva": "/playlist/" + lista, "dimentica": "/libreria"}.get(azione, "/tv"))
         except (ConnectionError, TimeoutError):
             self.close_connection = True
 
@@ -939,10 +1186,9 @@ class Richiesta(BaseHTTPRequestHandler):
     def vai(self, dove):
         self.testate(303, "text/html; charset=utf-8", 0, Location=dove)
 
-    def flusso(self, trasmissione):
+    def flusso(self, t):
         """Il file .ts mentre cresce: niente lunghezza, la connessione si chiude alla fine."""
-        t = trasmissione.flusso
-        if not t or not t.file.exists():
+        if not t.file.exists():
             return self.testo("Non trovato", 404)
         if t.finito:
             return self.file(t.file, "video/mpeg")
@@ -1041,6 +1287,7 @@ def main():
             sys.exit("config.json: l'indirizzo di %r deve iniziare con http:// o https://" % c["nome"])
     VIDEO.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(CACHE / "diretta", ignore_errors=True)  # resti dell'ultima accensione
+    carica_libreria()
     RUNTIME = runtime_js()
     print("Motore JavaScript per YouTube:", RUNTIME or "NESSUNO (YouTube potrebbe non funzionare)", flush=True)
     for lavoro in (aggiorna_meteo, precarica, aggiorna_schermata):
