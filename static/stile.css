@@ -83,7 +83,8 @@ button { cursor: pointer; border: 0; -webkit-appearance: none; }
 #coda { margin-bottom: 34px; }
 .riga { position: relative; min-height: 68px; padding: 0 124px 0 136px; margin-bottom: 12px; }
 .riga img { position: absolute; left: 0; top: 0; width: 120px; height: 68px; background: #0d3139; }
-.riga .nome { margin: 0; }
+.riga .nome { margin: 0; height: auto; max-height: 50px; }
+.riga .canale { margin: 0; }
 .riga form { position: absolute; right: 0; top: 10px; }
 .riga .tasto { font-size: 17px; margin: 0; }
 .accanto .scheda { width: 218px; }

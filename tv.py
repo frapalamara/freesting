@@ -12,7 +12,9 @@ SERVIZIO = "urn:schemas-upnp-org:service:AVTransport:1"
 RENDERER = "urn:schemas-upnp-org:device:MediaRenderer:1"
 FLAG = "DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
 # TS = flusso in tempo reale, senza salti; MP4 = file completo, si può andare avanti e indietro
-CARATTERISTICHE = {"video/mpeg": "DLNA.ORG_OP=00;" + FLAG, "video/mp4": "DLNA.ORG_OP=01;" + FLAG}
+CARATTERISTICHE = {"video/mpeg": "DLNA.ORG_OP=00;" + FLAG, "video/mp4": "DLNA.ORG_OP=01;" + FLAG,
+                   "image/jpeg": "DLNA.ORG_PN=JPEG_LRG;DLNA.ORG_OP=01;DLNA.ORG_CI=0;"
+                                 "DLNA.ORG_FLAGS=00D00000000000000000000000000000"}
 
 
 class ErroreTV(Exception):
@@ -107,8 +109,8 @@ def riproduci(tv, url, titolo, tipo):
     scheda = ('<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
               'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
               '<item id="1" parentID="0" restricted="1"><dc:title>%s</dc:title>'
-              '<upnp:class>object.item.videoItem</upnp:class><res protocolInfo="http-get:*:%s:%s">%s</res></item></DIDL-Lite>'
-              % (escape(titolo), tipo, CARATTERISTICHE[tipo], escape(url)))
+              '<upnp:class>object.item.%s</upnp:class><res protocolInfo="http-get:*:%s:%s">%s</res></item></DIDL-Lite>'
+              % (escape(titolo), "imageItem.photo" if tipo == "image/jpeg" else "videoItem", tipo, CARATTERISTICHE[tipo], escape(url)))
     try:
         comando(tv, "Stop")
     except ErroreTV:

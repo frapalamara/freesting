@@ -7,6 +7,7 @@ browser di una Samsung Smart TV del 2011-2012 (niente flexbox, fetch, HTTPS).
 import glob
 import html
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -46,6 +47,10 @@ lavori_lock = threading.RLock()  # protegge lavori, trasmissione, coda e cronolo
 un_download = threading.Lock()   # con 2 GB di RAM ne basta uno alla volta
 ultimo_aggiornamento = 0.0
 trasmissione = None  # la Trasmissione in corso verso la TV
+precaricato = None   # il Flusso del primo video in coda, preparato in anticipo
+schermata = None     # {"tv", "testi", "file"} se sulla TV c'è la schermata d'attesa
+avviso = ""          # esito dell'ultima richiesta di schermata, per il telecomando
+tv_lock = threading.Lock()  # un comando "riproduci" alla volta: la schermata non deve coprire un video
 
 e = html.escape
 
@@ -253,27 +258,26 @@ def lavora(vid):
 
 # ---------- trasmissione alla TV ----------
 
-class Trasmissione:
-    """Manda un video al lettore della TV mentre sta ancora arrivando da YouTube.
+class Flusso:
+    """Un video che arriva da YouTube in un file .ts che cresce.
 
-    yt-dlp scarica video e audio, ffmpeg li unisce senza ricodificarli in un file .ts che cresce,
-    e la TV lo legge da /diretta/ID.ts. Se il video è già completo usa quello.
+    yt-dlp scarica video e audio, ffmpeg li unisce senza ricodificarli. La TV può leggere
+    il file mentre cresce; quello del prossimo in coda viene preparato in anticipo.
     """
+    contatore = itertools.count()
 
-    def __init__(self, vid, completo):
-        self.vid, self.completo = vid, completo
-        self.titolo = (schede.get(vid) or {}).get("title") or "Video"
-        self.durata = (schede.get(vid) or {}).get("duration") or 0
-        self.testo, self.errore, self.tv = "Preparo...", False, None
-        self.stato_tv, self.posizione = "", 0
-        self.file = CACHE / "diretta" / (vid + ".ts")
-        self.finito = self.fermata = False
+    def __init__(self, vid):
+        self.vid, self.info = vid, {}
+        self.testo, self.errore = "Chiedo il video a YouTube...", ""
+        self.file = CACHE / "diretta" / ("%s-%d.ts" % (vid, next(self.contatore)))
+        self.finito = self.fermato = False
+        self.pronto = threading.Event()  # si può iniziare a guardare, oppure c'è un errore
         self.processi = []
         self.lucchetto = threading.Lock()
 
     def avvia_processo(self, comando, **opzioni):
         with self.lucchetto:
-            if self.fermata:
+            if self.fermato:
                 raise InterruptedError
             p = subprocess.Popen(comando, **opzioni)
             self.processi.append(p)
@@ -281,10 +285,11 @@ class Trasmissione:
 
     def chiudi(self):
         with self.lucchetto:
-            self.fermata = True
+            self.fermato = True
             for p in self.processi:
                 if p.poll() is None:
                     p.kill()
+        self.file.unlink(missing_ok=True)
 
     def leggi_info(self):
         for tentativo in (1, 2):
@@ -293,7 +298,7 @@ class Trasmissione:
                       "-f", FORMATO, "https://www.youtube.com/watch?v=" + self.vid),
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             uscita, errori = p.communicate()
-            if self.fermata:
+            if self.fermato:
                 raise InterruptedError
             if p.returncode == 0:
                 info = json.loads(uscita or "null")
@@ -307,15 +312,12 @@ class Trasmissione:
                     break
         raise RuntimeError(errori.strip()[-300:] or "YouTube non risponde")
 
-    def prepara_flusso(self):
-        info = self.leggi_info()
-        self.titolo = info.get("title") or self.titolo
-        self.durata = info.get("duration") or self.durata
-        shutil.rmtree(self.file.parent, ignore_errors=True)
-        self.file.parent.mkdir(parents=True)
+    def scarica(self):
+        self.info = self.leggi_info()
+        self.file.parent.mkdir(parents=True, exist_ok=True)
         dati = self.file.with_suffix(".json")
-        dati.write_text(json.dumps(info))
-        formati = info.get("requested_formats") or [info]
+        dati.write_text(json.dumps(self.info))
+        formati = self.info.get("requested_formats") or [self.info]
         sorgenti = [self.avvia_processo(ytdlp("--quiet", "--load-info-json", str(dati),
                                               "-f", f["format_id"], "-o", "-"), stdout=subprocess.PIPE)
                     for f in formati]
@@ -326,18 +328,66 @@ class Trasmissione:
              "-c", "copy", "-f", "mpegts", "-y", str(self.file)], pass_fds=tubi)
         for p in sorgenti:
             p.stdout.close()
-
-        def aspetta():
-            ffmpeg.wait()
-            self.finito = True
-        threading.Thread(target=aspetta, daemon=True).start()
         self.testo = "Carico i primi secondi..."
-        while not self.finito and not (self.file.exists() and self.file.stat().st_size > 3_000_000):
+        while ffmpeg.poll() is None:
+            if not self.pronto.is_set() and self.file.exists() and self.file.stat().st_size > 3_000_000:
+                self.pronto.set()
             time.sleep(0.2)
-        if self.fermata:
+        dati.unlink(missing_ok=True)
+        if self.fermato:
             raise InterruptedError
         if not self.file.exists() or not self.file.stat().st_size:
             raise RuntimeError("Il video non arriva da YouTube")
+
+    def prepara(self):
+        try:
+            self.scarica()
+        except InterruptedError:
+            self.errore = "Interrotto"
+            self.file.unlink(missing_ok=True)
+        except Exception as err:
+            print("flusso:", repr(err), file=sys.stderr, flush=True)
+            self.errore = str(err)
+        finally:
+            self.finito = True
+            self.pronto.set()
+
+
+class Trasmissione:
+    """Un video mandato al lettore della TV, dal primo comando alla fine della riproduzione."""
+
+    def __init__(self, vid, completo):
+        self.vid, self.completo = vid, completo
+        self.titolo = (schede.get(vid) or {}).get("title") or "Video"
+        self.durata = (schede.get(vid) or {}).get("duration") or 0
+        self.testo, self.errore, self.tv = "Preparo...", False, None
+        self.stato_tv, self.posizione = "", 0
+        self.flusso = None
+        self.fermata = False
+
+    def chiudi(self):
+        self.fermata = True
+        if self.flusso:
+            self.flusso.chiudi()
+
+    def aspetta_flusso(self):
+        global precaricato
+        with lavori_lock:
+            if self.fermata:
+                raise InterruptedError
+            if precaricato and precaricato.vid == self.vid and not precaricato.errore:
+                self.flusso, precaricato = precaricato, None
+            else:
+                self.flusso = Flusso(self.vid)
+                threading.Thread(target=self.flusso.prepara, daemon=True).start()
+        while not self.flusso.pronto.wait(0.3):
+            self.testo = self.flusso.testo
+        if self.fermata:
+            raise InterruptedError
+        if self.flusso.errore:
+            raise RuntimeError(self.flusso.errore)
+        self.titolo = self.flusso.info.get("title") or self.titolo
+        self.durata = self.flusso.info.get("duration") or self.durata
 
     def attiva(self):
         return not (self.fermata or self.errore or self.stato_tv == "FINITO")
@@ -373,7 +423,8 @@ class Trasmissione:
         self.stato_tv = "FINITO"
         # fermato dalla TV a metà video: la coda aspetta
         if assente < 60 and (not self.durata or self.posizione >= self.durata - 20):
-            prossimo(self)
+            if not prossimo(self):
+                mostra_schermata(self.tv)
 
     def esegui(self):
         try:
@@ -391,14 +442,14 @@ class Trasmissione:
                 self.titolo = pronto.stem[:-14]
                 percorso, tipo = "/file/%s.mp4" % self.vid, "video/mp4"
             else:
-                self.testo = "Chiedo il video a YouTube..."
-                self.prepara_flusso()
+                self.aspetta_flusso()
                 percorso, tipo = "/diretta/%s.ts" % self.vid, "video/mpeg"
-            if self.fermata:
-                return
             self.testo = "Avvio sulla TV... Se la TV chiede conferma, scegli Consenti."
             url = "http://%s:%d%s" % (tv.indirizzo_locale(self.tv), config["porta"], percorso)
-            tv.riproduci(self.tv, url, self.titolo, tipo)
+            with tv_lock:
+                if self.fermata:
+                    return
+                tv.riproduci(self.tv, url, self.titolo, tipo)
             self.testo = ""
             threading.Thread(target=cerca_simili, args=(self.vid, self.titolo), daemon=True).start()
             self.sorveglia()
@@ -416,9 +467,99 @@ class Trasmissione:
             "FINITO": "Finito", "ASSENTE": "La TV non risponde"}.get(self.stato_tv, self.stato_tv)
 
 
+def precarica():
+    """Tiene pronto il primo video in coda, senza rubare risorse a quello che sta partendo."""
+    global precaricato
+    falliti = set()  # se non va, si riprova solo quando tocca a lui
+    while True:
+        time.sleep(1)
+        with lavori_lock:
+            t, vid = trasmissione, coda[0] if coda else None
+            if precaricato and precaricato.vid != vid:
+                precaricato.chiudi()
+                precaricato = None
+            if precaricato and precaricato.errore:
+                falliti.add(vid)
+                precaricato.chiudi()
+                precaricato = None
+            occupato = t and t.attiva() and (
+                t.testo or simili.get(t.vid) is None or t.flusso and not t.flusso.finito)
+            if vid and not precaricato and not occupato and vid not in falliti and not trova(vid):
+                precaricato = Flusso(vid)
+                threading.Thread(target=precaricato.prepara, daemon=True).start()
+
+
+# ---------- schermata d'attesa sulla TV ----------
+
+def testi_schermata(indirizzo):
+    t = time.localtime()
+    return {"indirizzo": "%s:%d" % (indirizzo, config["porta"]),
+            "data": "%s %d %s" % (GIORNI[t.tm_wday].capitalize(), t.tm_mday, MESI[t.tm_mon - 1]),
+            "meteo": meteo if "°" in meteo else " "}
+
+
+def disegna_schermata(testi):
+    """Scrive i testi e il codice QR sullo sfondo già pronto e restituisce il file JPEG."""
+    import segno  # installato da installa.sh; serve solo qui
+    cartella = CACHE / "schermata"
+    shutil.rmtree(cartella, ignore_errors=True)
+    cartella.mkdir(parents=True)
+    for nome in ("testo.ttf", "titoli.ttf"):  # nomi semplici: i filtri di ffmpeg non amano i percorsi strani
+        shutil.copy(QUI / "static/font" / nome, cartella)
+    for nome, testo in testi.items():
+        (cartella / (nome + ".txt")).write_text(testo)
+    segno.make("http://" + testi["indirizzo"]).save(str(cartella / "qr.png"), scale=8, border=2,
+                                                      dark="#0c2a31", light="#d7e3d0")
+    scritta = "drawtext=textfile=%s.txt:expansion=none:fontfile=%s.ttf:fontsize=%d:fontcolor=%s:x=%d:y=%d"
+    filtro = "[1]scale=400:400:flags=neighbor,format=rgb24[qr];[0]format=rgb24[f];[f][qr]overlay=1330:300:format=rgb," + ",".join((
+        scritta % ("indirizzo", "titoli", 96, "0x0c2a31", 220, 455),
+        scritta % ("data", "titoli", 60, "white", 120, 850),
+        scritta % ("meteo", "testo", 46, "0xc3d8d6", 120, 930)))
+    file = cartella / ("%d.jpg" % time.time())  # nome sempre nuovo: la TV non deve riusare la vecchia
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(QUI / "static/schermata.png"), "-i", "qr.png",
+                    "-filter_complex", filtro, "-frames:v", "1", "-pix_fmt", "yuvj420p", "-q:v", "2", "-y", file.name],
+                   cwd=cartella, check=True, timeout=60)
+    return file
+
+
+def mostra_schermata(indirizzo_tv=None):
+    """Mette sulla TV l'indirizzo per collegarsi. Non copre mai un video in corso."""
+    global schermata, avviso
+    try:
+        indirizzo_tv = indirizzo_tv or tv.trova_tv()
+        ip = tv.indirizzo_locale(indirizzo_tv)
+        with tv_lock:
+            if trasmissione and trasmissione.attiva():
+                return
+            testi = testi_schermata(ip)
+            file = disegna_schermata(testi)
+            schermata = {"tv": indirizzo_tv, "testi": testi, "file": file}
+            tv.riproduci(indirizzo_tv, "http://%s/schermata/%s" % (testi["indirizzo"], file.name), "Freesting", "image/jpeg")
+            avviso = ""
+    except Exception as err:
+        print("schermata:", repr(err), file=sys.stderr, flush=True)
+        schermata, avviso = None, "Schermata non mostrata: %s" % err
+
+
+def aggiorna_schermata():
+    """Ridisegna la schermata se cambiano meteo o data, ma solo se la TV la sta ancora mostrando."""
+    while True:
+        time.sleep(60)
+        s = schermata
+        if not s or trasmissione and trasmissione.attiva():
+            continue
+        try:
+            if (testi_schermata(tv.indirizzo_locale(s["tv"])) != s["testi"]
+                    and tv.stato(s["tv"]) == "PLAYING" and schermata is s):
+                mostra_schermata(s["tv"])
+        except (OSError, tv.ErroreTV):
+            pass  # TV spenta
+
+
 def trasmetti(vid, completo=False):
-    global trasmissione
+    global trasmissione, schermata, avviso
     with lavori_lock:
+        schermata, avviso = None, ""
         if trasmissione:
             trasmissione.chiudi()
         if vid in coda:
@@ -434,16 +575,18 @@ def suggeriti():
 
 
 def prossimo(finito=None):
-    """Passa al prossimo in coda. Se lo chiede una persona e la coda è vuota, al primo suggerito."""
+    """Passa al prossimo in coda e dice se c'era. Se lo chiede una persona e la coda è vuota, al primo suggerito."""
     with lavori_lock:
         if finito and trasmissione is not finito:
-            return
+            return True
         scelta = coda[:1] or (suggeriti()[:1] if not finito else [])
         if scelta:
             trasmetti(scelta[0])
+        return bool(scelta)
 
 
 def comanda(azione, vid):
+    global schermata
     t = trasmissione
     if azione in ("ora", "completo"):
         trasmetti(vid, azione == "completo")
@@ -452,6 +595,15 @@ def comanda(azione, vid):
             if vid not in coda and len(coda) < 100:
                 coda.append(vid)
         titolo_di(vid)
+    elif azione == "schermata":
+        if not (t and t.attiva()):
+            threading.Thread(target=mostra_schermata, daemon=True).start()
+    elif azione == "ferma" and schermata and not (t and t.attiva()):
+        vecchia, schermata = schermata, None  # secondo "ferma": via anche la schermata
+        try:
+            tv.comando(vecchia["tv"], "Stop")
+        except (OSError, tv.ErroreTV) as err:
+            print("comando TV:", err, file=sys.stderr, flush=True)
     elif azione == "togli":
         with lavori_lock:
             if vid in coda:
@@ -474,7 +626,7 @@ def comanda(azione, vid):
                     tv.comando(t.tv, "Pause")
                     t.stato_tv = "PAUSED_PLAYBACK"
                 else:
-                    tv.comando(t.tv, "Stop")
+                    threading.Thread(target=mostra_schermata, args=(t.tv,), daemon=True).start()
             except (OSError, tv.ErroreTV) as err:
                 print("comando TV:", err, file=sys.stderr, flush=True)
 
@@ -503,8 +655,10 @@ def modulo_cerca(testo=""):
 
 def pagina_home():
     altri = [(c["nome"], c["url"]) for c in config["collegamenti"]] + [("Prova TV", "/prova")]
-    return pagina("", modulo_cerca() + '<div id="stato">%s</div><h2>Altro</h2><p>%s</p>' % (
-        html_stato(), " ".join('<a class="tasto" href="%s">%s</a>' % (e(u), e(n)) for n, u in altri)))
+    return pagina("", modulo_cerca() + '<div id="stato">%s</div><h2>Altro</h2>%s' % (
+        html_stato(),
+        '<form action="/tv" method="post"><button class="tasto" name="azione" value="schermata">'
+        "Mostra l'indirizzo sulla TV</button></form>" + " ".join('<a class="tasto" href="%s">%s</a>' % (e(u), e(n)) for n, u in altri)))
 
 
 def durata(secondi):
@@ -552,6 +706,13 @@ def pagina_scelta(vid):
         tasto(vid, "coda", "+ Coda", "tasto verde subito"), vid))
 
 
+def preparazione(vid):
+    p = precaricato
+    if trova(vid) or p and p.vid == vid and p.pronto.is_set() and not p.errore:
+        return "Pronto"
+    return "In preparazione..." if p and p.vid == vid else ""
+
+
 def stato_telecomando():
     """Tutto ciò che il telecomando mostra; i testi sono già HTML sicuro."""
     t = trasmissione
@@ -559,8 +720,8 @@ def stato_telecomando():
         in_coda, consigli = list(coda), suggeriti()[:9]
     dopo = (in_coda or consigli)[:1]
     if in_coda:
-        html_coda = "".join('<div class="riga"><img src="/copertina/%s.jpg" alt=""><span class="nome">%s</span>%s</div>' % (
-            v, e((schede.get(v) or {}).get("title") or "Video"),
+        html_coda = "".join('<div class="riga"><img src="/copertina/%s.jpg" alt=""><span class="nome">%s</span><span class="canale">%s</span>%s</div>' % (
+            v, e((schede.get(v) or {}).get("title") or "Video"), preparazione(v),
             tasto(v, "togli", "Togli", "tasto rosso subito")) for v in in_coda)
     else:
         html_coda = '<p>La coda è vuota. Premi "+ Coda" su un video e partirà alla fine di questo.</p>'
@@ -571,12 +732,18 @@ def stato_telecomando():
     else:
         html_simili = '<p><a href="/youtube">Cerca un video</a> per avere dei suggerimenti.</p>'
     tempo = ""
+    if t and t.attiva():
+        stato = t.descrizione()
+    elif avviso or schermata:
+        stato = avviso or "Sulla TV c'è l'indirizzo per collegarsi. Premi ferma per toglierlo."
+    else:
+        stato = t.descrizione() if t else "Scegli un video, oppure premi play per avviare la coda."
     if t and t.posizione:
         tempo = durata(t.posizione) + (" di " + durata(t.durata) if t.durata else "")
     return {
         "vid": t.vid if t else "",
         "titolo": e(t.titolo) if t else "Niente sulla TV",
-        "stato": e(t.descrizione()) if t else "Scegli un video, oppure premi play per avviare la coda.",
+        "stato": e(stato),
         "errore": bool(t and t.errore),
         "suona": bool(t and t.attiva() and t.stato_tv != "PAUSED_PLAYBACK"),
         "tempo": tempo,
@@ -709,6 +876,8 @@ class Richiesta(BaseHTTPRequestHandler):
                 self.json(stato_telecomando())
             elif sezione == "diretta" and trasmissione and vid == trasmissione.vid:
                 self.flusso(trasmissione)
+            elif sezione == "schermata" and schermata and resto == schermata["file"].name:
+                self.file(schermata["file"], "image/jpeg")
             elif url.path == "/prova":
                 self.testo(pagina_prova(agente))
             elif url.path == "/prova.mp4":
@@ -750,7 +919,7 @@ class Richiesta(BaseHTTPRequestHandler):
             if azione == "completo" and not vid and trasmissione:
                 vid = trasmissione.vid
             if self.path != "/tv" or not (
-                    azione in ("pausa", "riprendi", "ferma", "salta")
+                    azione in ("pausa", "riprendi", "ferma", "salta", "schermata")
                     or azione in ("ora", "completo", "coda", "togli") and ID_VIDEO.fullmatch(vid)):
                 return self.testo("Richiesta non valida", 400)
             comanda(azione, vid)
@@ -770,8 +939,11 @@ class Richiesta(BaseHTTPRequestHandler):
     def vai(self, dove):
         self.testate(303, "text/html; charset=utf-8", 0, Location=dove)
 
-    def flusso(self, t):
+    def flusso(self, trasmissione):
         """Il file .ts mentre cresce: niente lunghezza, la connessione si chiude alla fine."""
+        t = trasmissione.flusso
+        if not t or not t.file.exists():
+            return self.testo("Non trovato", 404)
         if t.finito:
             return self.file(t.file, "video/mpeg")
         print(self.client_address[0], self.command, self.path, self.headers.get("Range"),
@@ -786,7 +958,7 @@ class Richiesta(BaseHTTPRequestHandler):
         if self.command == "HEAD":
             return
         with open(t.file, "rb") as f:
-            while not t.fermata:
+            while not t.fermato:
                 finito = t.finito  # letto prima di f.read: così l'ultimo pezzo non si perde
                 blocco = f.read(65536)
                 if blocco:
@@ -832,7 +1004,7 @@ class Richiesta(BaseHTTPRequestHandler):
                 parte = intervallo(self.headers.get("Range"), totale)
             except ValueError:
                 return self.testate(416, tipo, 0, Content_Range="bytes */%d" % totale)
-            if tipo.startswith("video/"):  # per capire dal registro cosa chiede la TV
+            if tipo in tv.CARATTERISTICHE:  # per capire dal registro cosa chiede la TV
                 print(self.client_address[0], self.command, self.path, self.headers.get("Range"),
                       self.headers.get("User-Agent"), flush=True)
             inizio, fine = parte or (0, totale - 1)
@@ -840,7 +1012,7 @@ class Richiesta(BaseHTTPRequestHandler):
             if tipo == "font/ttf":
                 altre["Cache_Control"] = "max-age=604800"
             if tipo in tv.CARATTERISTICHE:
-                altre.update({"transferMode.dlna.org": "Streaming",
+                altre.update({"transferMode.dlna.org": "Interactive" if tipo == "image/jpeg" else "Streaming",
                               "contentFeatures.dlna.org": tv.CARATTERISTICHE[tipo]})
             if parte:
                 altre["Content_Range"] = "bytes %d-%d/%d" % (inizio, fine, totale)
@@ -868,9 +1040,11 @@ def main():
         if not c["url"].startswith(("http://", "https://")):
             sys.exit("config.json: l'indirizzo di %r deve iniziare con http:// o https://" % c["nome"])
     VIDEO.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(CACHE / "diretta", ignore_errors=True)  # resti dell'ultima accensione
     RUNTIME = runtime_js()
     print("Motore JavaScript per YouTube:", RUNTIME or "NESSUNO (YouTube potrebbe non funzionare)", flush=True)
-    threading.Thread(target=aggiorna_meteo, daemon=True).start()
+    for lavoro in (aggiorna_meteo, precarica, aggiorna_schermata):
+        threading.Thread(target=lavoro, daemon=True).start()
     print("Freesting attivo sulla porta", config["porta"], flush=True)
     ThreadingHTTPServer(("0.0.0.0", config["porta"]), Richiesta).serve_forever()
 

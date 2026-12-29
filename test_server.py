@@ -105,10 +105,30 @@ class Prove(unittest.TestCase):
             t = server.Trasmissione("a" * 11, False)
             t.durata = durata
             with mock.patch.object(server.time, "sleep"), mock.patch.object(server, "prossimo") as prossimo, \
+                    mock.patch.object(server, "mostra_schermata"), \
                     mock.patch.object(server.tv, "stato", side_effect=["STOPPED", "PLAYING", "PLAYING", "STOPPED", "STOPPED"]), \
                     mock.patch.object(server.tv, "posizione", side_effect=posizioni):
                 t.sorveglia()
             self.assertEqual(prossimo.called, avanza, posizioni)
+
+    def test_schermata_non_copre_un_video(self):
+        with mock.patch.object(server, "trasmissione", server.Trasmissione("a" * 11, False)), \
+                mock.patch.object(server, "disegna_schermata") as disegna, \
+                mock.patch.object(server.tv, "riproduci") as riproduci:
+            server.mostra_schermata("http://127.0.0.1:1/x")
+            disegna.assert_not_called()
+            riproduci.assert_not_called()
+
+    def test_precaricato_usato_una_volta(self):
+        pronto = server.Flusso("a" * 11)
+        pronto.info = {"title": "Titolo", "duration": 9}
+        pronto.pronto.set()
+        with mock.patch.object(server, "precaricato", pronto):
+            t = server.Trasmissione("a" * 11, False)
+            t.aspetta_flusso()
+            self.assertIs(t.flusso, pronto)
+            self.assertIsNone(server.precaricato)
+        self.assertEqual((t.titolo, t.durata), ("Titolo", 9))
 
     def test_link_incollato(self):
         for link in ("https://youtu.be/abcdefghij-?si=x", "https://www.youtube.com/watch?app=m%26v=abcdefghij-",

@@ -35,7 +35,14 @@ Se fermi un video a metà con il telecomando vero della TV, la coda aspetta: pre
 
 - La TV deve essere accesa. La prima volta può chiedere di autorizzare il PC: scegli *Consenti*.
 - In tempo reale non si può saltare avanti nel video; con "Scarica prima tutto il video" sì.
+- Il primo video in coda viene preparato in anticipo: quando accanto c'è scritto "Pronto" parte quasi subito.
 - La coda si svuota se il server si riavvia.
+
+### La schermata d'attesa
+
+Quando la coda finisce, o premi ferma, sulla TV compare l'indirizzo di Freesting con un codice QR, la data e il meteo.
+Premi ferma di nuovo per toglierla. Per metterla quando vuoi: Home → **Mostra l'indirizzo sulla TV**.
+Non compare da sola se stai guardando altro.
 
 ## Pulsanti e città
 

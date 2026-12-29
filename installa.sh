@@ -24,9 +24,9 @@ if [ -f "$VECCHI.service" ]; then
   [ -e "$BASE/freesting" ] || mv "$BASE/pannello-tv" "$BASE/freesting" 2>/dev/null || true
 fi
 
-echo "==> yt-dlp"
+echo "==> yt-dlp e segno"
 python -m venv .venv
-.venv/bin/pip install -qU "yt-dlp[default]"
+.venv/bin/pip install -qU "yt-dlp[default]" segno   # segno disegna il codice QR
 
 if [ ! -f config.json ]; then
   read -rp "Città per il meteo [Roma]: " CITTA
