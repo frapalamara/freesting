@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pannello per la TV: orologio, meteo, stato del PC, pulsanti e YouTube.
+"""Freesting, pannello per la TV: orologio, meteo, stato del PC, pulsanti e YouTube.
 
 Le pagine sono HTML/CSS/JS volutamente vecchio stile: devono funzionare sul
 browser di una Samsung Smart TV del 2011-2012 (niente flexbox, fetch, HTTPS).
@@ -23,7 +23,7 @@ from pathlib import Path
 import tv
 
 QUI = Path(__file__).resolve().parent
-CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "pannello-tv"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "freesting"
 VIDEO = CACHE / "video"   # questa cartella è condivisa anche con AllShare/DLNA
 CACHE_MAX = 5 * 1024**3
 DURATA_MAX = 3 * 3600
@@ -38,8 +38,11 @@ FORMATO = "bv*[vcodec^=avc1][height<=720]+ba[ext=m4a]/b[ext=mp4][vcodec^=avc1][h
 config = {"porta": 8080, "citta": "Roma", "collegamenti": []}
 meteo = "Meteo in caricamento..."
 lavori = {}          # id video -> testo di avanzamento, oppure ("errore", testo)
-titoli = {}          # id video -> titolo, dalle ricerche fatte
-lavori_lock = threading.Lock()
+schede = {}          # id video -> {"title", "channel", "duration"}, dalle ricerche fatte
+simili = {}          # id video -> id dei video suggeriti (None = li sto cercando)
+coda = []            # id dei prossimi video; shortcut: solo in memoria, si svuota al riavvio
+cronologia = []      # id già trasmessi: non vanno suggeriti di nuovo
+lavori_lock = threading.RLock()  # protegge lavori, trasmissione, coda e cronologia
 un_download = threading.Lock()   # con 2 GB di RAM ne basta uno alla volta
 ultimo_aggiornamento = 0.0
 trasmissione = None  # la Trasmissione in corso verso la TV
@@ -107,13 +110,16 @@ def html_stato():
     disco = shutil.disk_usage(Path.home())
     minuti = int(float(Path("/proc/uptime").read_text().split()[0]) // 60)
     righe = (
-        ("Memoria", "%d%%" % (100 - 100 * mem["MemAvailable"] // mem["MemTotal"])),
+        ("Memoria usata", "%d%%" % (100 - 100 * mem["MemAvailable"] // mem["MemTotal"])),
         ("Disco libero", "%d GB" % (disco.free // 10**9)),
         ("CPU", temperatura_cpu()),
         ("Acceso da", "%dh %02dm" % divmod(minuti, 60)),
     )
-    return ('<div class="ora">%s</div><div class="data">%s %d %s</div><div class="meteo">%s</div><div class="pc">%s</div>'
-            % (time.strftime("%H:%M", t), GIORNI[t.tm_wday], t.tm_mday, MESI[t.tm_mon - 1], e(meteo),
+    video = trasmissione
+    sulla_tv = ('<a class="sulla-tv" href="/tv">Sulla TV: <b>%s</b></a>' % e(video.titolo)
+                if video and video.attiva() else "")
+    return ('<div class="ora">%s</div><div class="data">%s %d %s</div><div class="meteo">%s</div>%s<div class="pc">%s</div>'
+            % (time.strftime("%H:%M", t), GIORNI[t.tm_wday], t.tm_mday, MESI[t.tm_mon - 1], e(meteo), sulla_tv,
                "".join('<span class="dato">%s <b>%s</b></span> ' % r for r in righe)))
 
 
@@ -135,14 +141,46 @@ def ytdlp(*argomenti):
     return [sys.executable, "-m", "yt_dlp", "--ignore-config", "--no-warnings", *js, *argomenti]
 
 
-def cerca(testo):
-    r = subprocess.run(ytdlp("--flat-playlist", "-J", "ytsearch12:" + testo),
+def elenca(indirizzo):
+    """Fino a 16 video di una ricerca o di una playlist."""
+    r = subprocess.run(ytdlp("--flat-playlist", "--playlist-items", "1:16", "-J", indirizzo),
                        capture_output=True, text=True, timeout=90)
     if r.returncode:
-        raise RuntimeError(r.stderr.strip()[-300:] or "ricerca fallita")
-    video = [v for v in json.loads(r.stdout)["entries"] if ID_VIDEO.fullmatch(v.get("id") or "")]
-    titoli.update((v["id"], v.get("title") or v["id"]) for v in video)
-    return video
+        raise RuntimeError(r.stderr.strip()[-300:] or "YouTube non risponde")
+    video = [v for v in json.loads(r.stdout).get("entries") or [] if ID_VIDEO.fullmatch(v.get("id") or "")]
+    for v in video:
+        schede[v["id"]] = {c: v.get(c) for c in ("title", "channel", "duration")}
+    return [v["id"] for v in video]
+
+
+def titolo_di(vid):
+    file = trova(vid)
+    if file:
+        return file.stem[:-14]
+    if vid not in schede:  # link incollato: il titolo lo dice YouTube
+        try:
+            d = scarica_json("https://www.youtube.com/oembed?format=json&url=https://youtu.be/" + vid)
+            schede[vid] = {"title": d["title"], "channel": d.get("author_name"), "duration": None}
+        except (OSError, ValueError, KeyError):
+            return "Video"
+    return schede[vid]["title"] or "Video"
+
+
+def cerca_simili(vid, titolo):
+    """Il "mix" che YouTube crea da un video; se non c'è, una ricerca con lo stesso titolo."""
+    with lavori_lock:
+        if vid in simili:
+            return
+        simili[vid] = None
+    trovati = []
+    for indirizzo in ("https://www.youtube.com/watch?v=%s&list=RD%s" % (vid, vid), "ytsearch16:" + titolo):
+        try:
+            trovati = [v for v in elenca(indirizzo) if v != vid]
+        except Exception as err:
+            print("video simili:", err, file=sys.stderr, flush=True)
+        if trovati:
+            break
+    simili[vid] = trovati
 
 
 def aggiorna_ytdlp():
@@ -224,8 +262,10 @@ class Trasmissione:
 
     def __init__(self, vid, completo):
         self.vid, self.completo = vid, completo
-        self.titolo = titoli.get(vid, "Video")
+        self.titolo = (schede.get(vid) or {}).get("title") or "Video"
+        self.durata = (schede.get(vid) or {}).get("duration") or 0
         self.testo, self.errore, self.tv = "Preparo...", False, None
+        self.stato_tv, self.posizione = "", 0
         self.file = CACHE / "diretta" / (vid + ".ts")
         self.finito = self.fermata = False
         self.processi = []
@@ -270,6 +310,7 @@ class Trasmissione:
     def prepara_flusso(self):
         info = self.leggi_info()
         self.titolo = info.get("title") or self.titolo
+        self.durata = info.get("duration") or self.durata
         shutil.rmtree(self.file.parent, ignore_errors=True)
         self.file.parent.mkdir(parents=True)
         dati = self.file.with_suffix(".json")
@@ -298,8 +339,45 @@ class Trasmissione:
         if not self.file.exists() or not self.file.stat().st_size:
             raise RuntimeError("Il video non arriva da YouTube")
 
+    def attiva(self):
+        return not (self.fermata or self.errore or self.stato_tv == "FINITO")
+
+    def sorveglia(self):
+        """Segue la riproduzione e, quando il video finisce, passa al prossimo in coda."""
+        partito, visto, fermo, assente, la_tv_dice = False, 0.0, 0, 0, False
+        ultimo = time.monotonic()
+        while not self.fermata and assente < 60:
+            time.sleep(2)
+            try:
+                stato = tv.stato(self.tv)
+                posizione = tv.posizione(self.tv) if stato in ("PLAYING", "PAUSED_PLAYBACK") else 0
+                assente = 0
+            except (OSError, tv.ErroreTV):
+                stato, posizione = "ASSENTE", 0
+                assente += 1
+            adesso = time.monotonic()
+            if stato == "PLAYING":
+                partito, fermo = True, 0
+                visto += adesso - ultimo
+            ultimo = adesso
+            la_tv_dice = la_tv_dice or posizione > 0
+            if posizione or not la_tv_dice:  # certe TV non riportano la posizione: conto io
+                self.posizione = posizione or int(visto)
+            self.stato_tv = stato
+            if partito and stato in ("STOPPED", "NO_MEDIA_PRESENT"):
+                fermo += 1
+                if fermo == 2:  # due letture di fila: non è un'incertezza della TV
+                    break
+        if self.fermata:
+            return
+        self.stato_tv = "FINITO"
+        # fermato dalla TV a metà video: la coda aspetta
+        if assente < 60 and (not self.durata or self.posizione >= self.durata - 20):
+            prossimo(self)
+
     def esegui(self):
         try:
+            self.titolo = titolo_di(self.vid)
             self.testo = "Cerco la TV..."
             self.tv = tv.trova_tv()
             if self.completo and not trova(self.vid):
@@ -321,7 +399,9 @@ class Trasmissione:
             self.testo = "Avvio sulla TV... Se la TV chiede conferma, scegli Consenti."
             url = "http://%s:%d%s" % (tv.indirizzo_locale(self.tv), config["porta"], percorso)
             tv.riproduci(self.tv, url, self.titolo, tipo)
-            self.testo = "Inviato alla TV"
+            self.testo = ""
+            threading.Thread(target=cerca_simili, args=(self.vid, self.titolo), daemon=True).start()
+            self.sorveglia()
         except InterruptedError:
             pass
         except Exception as err:
@@ -330,137 +410,212 @@ class Trasmissione:
             self.testo, self.errore = str(err), True
 
     def descrizione(self):
-        if self.testo != "Inviato alla TV":
-            return self.testo
-        try:
-            stato = tv.stato(self.tv)
-        except (OSError, tv.ErroreTV):
-            return "La TV non risponde"
-        return {"PLAYING": "In riproduzione", "PAUSED_PLAYBACK": "In pausa", "TRANSITIONING": "La TV sta caricando...",
-                "STOPPED": "Fermo", "NO_MEDIA_PRESENT": "Fermo"}.get(stato, stato)
+        return self.testo or {
+            "": "Inviato alla TV", "PLAYING": "In riproduzione", "PAUSED_PLAYBACK": "In pausa",
+            "TRANSITIONING": "La TV sta caricando...", "STOPPED": "Fermo", "NO_MEDIA_PRESENT": "Fermo",
+            "FINITO": "Finito", "ASSENTE": "La TV non risponde"}.get(self.stato_tv, self.stato_tv)
 
 
-def trasmetti(vid, completo):
+def trasmetti(vid, completo=False):
     global trasmissione
     with lavori_lock:
         if trasmissione:
             trasmissione.chiudi()
+        if vid in coda:
+            coda.remove(vid)
+        cronologia.append(vid)
         trasmissione = Trasmissione(vid, completo)
         threading.Thread(target=trasmissione.esegui, daemon=True).start()
 
 
-def comanda(azione):
+def suggeriti():
+    ultimo = trasmissione.vid if trasmissione else None
+    return [v for v in simili.get(ultimo) or [] if v not in coda and v not in cronologia]
+
+
+def prossimo(finito=None):
+    """Passa al prossimo in coda. Se lo chiede una persona e la coda è vuota, al primo suggerito."""
+    with lavori_lock:
+        if finito and trasmissione is not finito:
+            return
+        scelta = coda[:1] or (suggeriti()[:1] if not finito else [])
+        if scelta:
+            trasmetti(scelta[0])
+
+
+def comanda(azione, vid):
     t = trasmissione
-    if not t:
-        return
-    if azione == "ferma":
-        t.chiudi()
-        t.testo = "Fermato"
-    if t.tv:
-        try:
-            if azione == "riprendi":
-                tv.comando(t.tv, "Play", Speed="1")
-            else:
-                tv.comando(t.tv, {"ferma": "Stop", "pausa": "Pause"}[azione])
-        except (OSError, tv.ErroreTV) as err:
-            print("comando TV:", err, file=sys.stderr, flush=True)
+    if azione in ("ora", "completo"):
+        trasmetti(vid, azione == "completo")
+    elif azione == "coda":
+        with lavori_lock:
+            if vid not in coda and len(coda) < 100:
+                coda.append(vid)
+        titolo_di(vid)
+    elif azione == "togli":
+        with lavori_lock:
+            if vid in coda:
+                coda.remove(vid)
+    elif azione == "salta" or azione == "riprendi" and not (t and t.attiva()):
+        if azione == "riprendi" and t and not coda:
+            trasmetti(t.vid, t.completo)  # niente in coda: rivedi l'ultimo
+        else:
+            prossimo()
+    elif t:
+        if azione == "ferma":
+            t.chiudi()
+            t.testo = "Fermato"
+        if t.tv:
+            try:
+                if azione == "riprendi":
+                    tv.comando(t.tv, "Play", Speed="1")
+                    t.stato_tv = "PLAYING"
+                elif azione == "pausa":
+                    tv.comando(t.tv, "Pause")
+                    t.stato_tv = "PAUSED_PLAYBACK"
+                else:
+                    tv.comando(t.tv, "Stop")
+            except (OSError, tv.ErroreTV) as err:
+                print("comando TV:", err, file=sys.stderr, flush=True)
 
 
 # ---------- pagine ----------
 
-def pagina(titolo, corpo, ricarica=0):
+def pagina(titolo, corpo, ricarica=0, qui=""):
+    voci = (("Cerca", "/youtube"), ("Telecomando", "/tv"))
     return """<!DOCTYPE html>
 <html lang="it"><head><meta charset="utf-8"><title>%s</title>%s
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#14424b">
 <link rel="stylesheet" href="/stile.css"></head><body><div id="pagina">
+<div class="testata"><a class="marchio" href="/"><span class="pungiglione"></span>freesting</a>%s</div>
 %s
-</div></body></html>""" % (e(titolo), '<meta http-equiv="refresh" content="%d">' % ricarica if ricarica else "", corpo)
+</div><script src="/app.js"></script></body></html>""" % (
+        e(titolo + " - Freesting" if titolo else "Freesting"),
+        '<meta http-equiv="refresh" content="%d">' % ricarica if ricarica else "",
+        " ".join('<a class="voce%s" href="%s">%s</a>' % (" qui" if u == qui else "", u, n) for n, u in voci), corpo)
 
 
-INDIETRO = '<p class="barra"><a class="tasto" href="/">Home</a> <a class="tasto" href="/youtube">YouTube</a></p>'
+def modulo_cerca(testo=""):
+    return """<form class="cerca" action="/youtube" method="get"><label for="q">Cerca su YouTube o incolla un link</label>
+<input id="q" name="q" type="text" value="%s"><button class="tasto giallo" type="submit">Cerca</button></form>""" % e(testo)
 
 
 def pagina_home():
-    app = [("YouTube", "/youtube"), ("Telecomando", "/tv"), ("Prova TV", "/prova")]
-    app += [(c["nome"], c["url"]) for c in config["collegamenti"]]
-    return pagina("Pannello", '<div id="stato">%s</div><div class="app">%s</div>%s' % (
-        html_stato(),
-        " ".join('<a class="icona" href="%s">%s</a>' % (e(u), e(n)) for n, u in app),
-        aggiorna_stato("/stato", 20000)))
-
-
-def pagina_youtube(testo):
-    corpo = """<p class="barra"><a class="tasto" href="/">Home</a></p>
-<form action="/youtube" method="get"><label for="q">Cerca su YouTube o incolla un link</label>
-<input id="q" name="q" type="text" value="%s"> <input class="tasto" type="submit" value="Cerca"></form>""" % e(testo)
-    if testo:
-        try:
-            video = cerca(testo)
-            corpo += '<div class="video">%s</div>' % " ".join(
-                '<a class="scheda" href="/video/%s"><img src="/copertina/%s.jpg" alt="" width="240" height="135">'
-                '<span class="titolo">%s</span><span class="canale">%s</span></a>' % (
-                    v["id"], v["id"], e(v.get("title") or ""),
-                    e(" - ".join(filter(None, (v.get("channel"), durata(v.get("duration")))))))
-                for v in video) if video else "<p>Nessun risultato.</p>"
-        except Exception as err:
-            corpo += '<p class="errore">Ricerca non riuscita: %s</p>' % e(str(err))
-    return pagina("YouTube", corpo)
+    altri = [(c["nome"], c["url"]) for c in config["collegamenti"]] + [("Prova TV", "/prova")]
+    return pagina("", modulo_cerca() + '<div id="stato">%s</div><h2>Altro</h2><p>%s</p>' % (
+        html_stato(), " ".join('<a class="tasto" href="%s">%s</a>' % (e(u), e(n)) for n, u in altri)))
 
 
 def durata(secondi):
-    if not secondi:
-        return "diretta"
     m, s = divmod(int(secondi), 60)
     return "%d:%02d:%02d" % (m // 60, m % 60, s) if m >= 60 else "%d:%02d" % (m, s)
 
 
+def tasto(vid, azione, scritta, classe):
+    """Modulo con un solo tasto: funziona anche senza JavaScript."""
+    return ('<form action="/tv" method="post"><input type="hidden" name="vid" value="%s">'
+            '<button class="%s" name="azione" value="%s">%s</button></form>' % (vid, classe, azione, scritta))
+
+
+def html_schede(ids):
+    pezzi = []
+    for vid in ids:
+        v = schede.get(vid) or {}
+        in_coda = vid in coda
+        pezzi.append("""<div class="scheda"><a class="foto" href="/video/%s"><img src="/copertina/%s.jpg" alt="">%s</a>
+<a class="nome" href="/video/%s">%s</a><span class="canale">%s</span>
+<form action="/tv" method="post"><input type="hidden" name="vid" value="%s">
+<button class="tasto giallo" name="azione" value="ora">Guarda</button>
+<button class="tasto %s" name="azione" value="coda">%s</button></form></div>""" % (
+            vid, vid, '<span class="durata">%s</span>' % durata(v["duration"]) if v.get("duration") else "",
+            vid, e(v.get("title") or "Video"), e(v.get("channel") or ""), vid,
+            "fatto" if in_coda else "verde subito", "In coda" if in_coda else "+ Coda"))
+    return " ".join(pezzi)
+
+
+def pagina_youtube(testo):
+    corpo = modulo_cerca(testo)
+    if testo:
+        try:
+            corpo += html_schede(elenca("ytsearch16:" + testo)) or "<p>Nessun video trovato. Prova con altre parole.</p>"
+        except Exception as err:
+            corpo += '<p class="errore">Ricerca non riuscita: %s</p>' % e(str(err))
+    return pagina(testo or "Cerca", corpo, qui="/youtube")
+
+
 def pagina_scelta(vid):
-    file = trova(vid)
-    titolo = file.stem[:-14] if file else titoli.get(vid, "Video")
-    return pagina(titolo, INDIETRO + """<p><img src="/copertina/%s.jpg" alt="" width="320" height="180"></p><h1>%s</h1>
-<form action="/tv/trasmetti" method="post"><input type="hidden" name="vid" value="%s">
-<input class="tasto grande" type="submit" value="Guarda sulla TV"></form>
-<p><a class="tasto secondario" href="/video/%s?qui=1">Guarda su questo schermo</a></p>""" % (vid, e(titolo), vid, vid))
+    titolo = titolo_di(vid)
+    return pagina(titolo, """<p><img src="/copertina/%s.jpg" alt="" width="320" height="180"></p><h1>%s</h1>
+%s%s<p><a class="tasto" href="/video/%s?qui=1">Guarda su questo schermo</a></p>""" % (
+        vid, e(titolo), tasto(vid, "ora", "Guarda sulla TV", "tasto giallo"),
+        tasto(vid, "coda", "+ Coda", "tasto verde subito"), vid))
 
 
-def html_tv():
+def stato_telecomando():
+    """Tutto ciò che il telecomando mostra; i testi sono già HTML sicuro."""
     t = trasmissione
-    if not t:
-        return "<p>Niente in riproduzione. Scegli un video da YouTube.</p>"
-    return '<h1>%s</h1><p class="%s">%s</p>' % (e(t.titolo), "errore" if t.errore else "attesa", e(t.descrizione()))
+    with lavori_lock:
+        in_coda, consigli = list(coda), suggeriti()[:9]
+    dopo = (in_coda or consigli)[:1]
+    if in_coda:
+        html_coda = "".join('<div class="riga"><img src="/copertina/%s.jpg" alt=""><span class="nome">%s</span>%s</div>' % (
+            v, e((schede.get(v) or {}).get("title") or "Video"),
+            tasto(v, "togli", "Togli", "tasto rosso subito")) for v in in_coda)
+    else:
+        html_coda = '<p>La coda è vuota. Premi "+ Coda" su un video e partirà alla fine di questo.</p>'
+    if consigli:
+        html_simili = html_schede(consigli)
+    elif t and t.attiva() and simili.get(t.vid, None) is None:
+        html_simili = "<p>I suggerimenti arrivano poco dopo l'inizio del video.</p>"
+    else:
+        html_simili = '<p><a href="/youtube">Cerca un video</a> per avere dei suggerimenti.</p>'
+    tempo = ""
+    if t and t.posizione:
+        tempo = durata(t.posizione) + (" di " + durata(t.durata) if t.durata else "")
+    return {
+        "vid": t.vid if t else "",
+        "titolo": e(t.titolo) if t else "Niente sulla TV",
+        "stato": e(t.descrizione()) if t else "Scegli un video, oppure premi play per avviare la coda.",
+        "errore": bool(t and t.errore),
+        "suona": bool(t and t.attiva() and t.stato_tv != "PAUSED_PLAYBACK"),
+        "tempo": tempo,
+        "percento": min(100, 100 * t.posizione // t.durata) if t and t.durata else 0,
+        "dopo": "Dopo: " + e((schede.get(dopo[0]) or {}).get("title") or "Video") if dopo else "",
+        "coda": html_coda,
+        "simili": html_simili,
+    }
 
 
 def pagina_tv():
-    tasti = " ".join('<button class="tasto grande" name="azione" value="%s">%s</button>' % c
-                     for c in (("pausa", "Pausa"), ("riprendi", "Riprendi"), ("ferma", "Ferma")))
-    riprova = """<p>Non parte? Così aspetti il download, ma la TV riceve un file normale:</p>
-<form action="/tv/trasmetti" method="post"><input type="hidden" name="vid" value="%s">
-<input type="hidden" name="completo" value="1">
-<input class="tasto secondario" type="submit" value="Scarica tutto e poi trasmetti"></form>""" % trasmissione.vid if trasmissione else ""
-    return pagina("Telecomando", INDIETRO + '<div id="stato">%s</div><form action="/tv/comando" method="post">%s</form>%s%s' % (
-        html_tv(), tasti, riprova, aggiorna_stato("/tv/stato", 2500)))
-
-
-def aggiorna_stato(url, ogni):
-    return """<script>
-setInterval(function () {
-  var x = new XMLHttpRequest();
-  x.onreadystatechange = function () {
-    if (x.readyState == 4 && x.status == 200) document.getElementById('stato').innerHTML = x.responseText;
-  };
-  x.open('GET', '%s?' + new Date().getTime(), true);
-  x.send(null);
-}, %d);
-</script>""" % (url, ogni)
+    s = stato_telecomando()
+    nome = "Pausa" if s["suona"] else "Riproduci"
+    return pagina("Telecomando", """<h1 class="nascosto">Telecomando</h1>
+<div id="telecomando" class="telecomando%s">
+<div class="schermo"><div id="titolo">%s</div><div id="stato-tv">%s</div>
+<div class="binario"><div id="avanzamento" style="width: %d%%"></div></div><div id="tempo">%s</div></div>
+<form class="pulsantiera" action="/tv" method="post">
+<button class="chiave rosso subito" name="azione" value="ferma" title="Ferma"><span class="segno stop"></span><span class="nascosto">Ferma</span></button>
+<button id="centrale" class="chiave giallo subito" name="azione" value="%s" title="%s"><span id="segno-centrale" class="segno %s"></span><span id="nome-centrale" class="nascosto">%s</span></button>
+<button class="chiave blu subito" name="azione" value="salta" title="Prossimo video"><span class="segno salta"><span></span></span><span class="nascosto">Prossimo video</span></button>
+</form>
+<div id="dopo" class="dopo">%s</div>
+<form id="piano-b" class="piano-b" action="/tv" method="post"%s>Non parte?
+<button class="link subito" name="azione" value="completo">Scarica prima tutto il video</button></form>
+</div>
+<div class="accanto"><h2>In coda</h2><div id="coda">%s</div><h2>Prossimi video</h2><div id="simili">%s</div></div>
+<div class="fine"></div>""" % (
+        " guasto" if s["errore"] else "", s["titolo"], s["stato"], s["percento"], s["tempo"],
+        "pausa" if s["suona"] else "riprendi", nome, "pausa" if s["suona"] else "play", nome,
+        s["dopo"], "" if s["vid"] else ' style="display: none"', s["coda"], s["simili"]), qui="/tv")
 
 
 def pagina_video(vid, riprova, agente):
-    titolo = titoli.get(vid, "Video")
+    titolo = titolo_di(vid)
     file = trova(vid)
     if file:
-        titolo = file.stem[:-14]
         os.utime(file)  # visto di recente: sarà l'ultimo a essere cancellato
-        return pagina(titolo, INDIETRO + riproduttore("/file/%s.mp4" % vid, 110, agente)
+        return pagina(titolo, riproduttore("/file/%s.mp4" % vid, 110, agente)
                       + "<h1>%s</h1>" % e(titolo) + ALLSHARE)
     with lavori_lock:
         stato = lavori.get(vid)
@@ -468,13 +623,13 @@ def pagina_video(vid, riprova, agente):
             stato = lavori[vid] = "In coda..."
             threading.Thread(target=lavora, args=(vid,), daemon=True).start()
     if isinstance(stato, tuple):
-        return pagina(titolo, INDIETRO + '<h1>%s</h1><p class="errore">%s</p><p><a class="tasto" href="/video/%s?qui=1&amp;riprova=1">Riprova</a></p>'
+        return pagina(titolo, '<h1>%s</h1><p class="errore">%s</p><p><a class="tasto" href="/video/%s?qui=1&amp;riprova=1">Riprova</a></p>'
                       % (e(titolo), e(stato[1]), vid))
-    return pagina(titolo, INDIETRO + '<h1>%s</h1><p class="attesa">%s</p><p>Il video parte da solo appena pronto.</p>'
+    return pagina(titolo, '<h1>%s</h1><p class="attesa">%s</p><p>Il video parte da solo appena pronto.</p>'
                   % (e(titolo), e(stato)), ricarica=4)
 
 
-ALLSHARE = ("<p>Se qui non si vede: Smart Hub, <b>AllShare</b> (o il tasto Source), <b>Pannello TV</b>, "
+ALLSHARE = ("<p>Se qui non si vede: Smart Hub, <b>AllShare</b> (o il tasto Source), <b>Freesting</b>, "
             "poi scegli il video dalla cartella.</p>")
 
 
@@ -497,7 +652,7 @@ if (h > 200 && document.documentElement.clientWidth > 700) { v.style.height = h 
 
 
 def pagina_prova(agente):
-    return pagina("Prova TV", INDIETRO + """
+    return pagina("Prova TV", """
 <p>Schermo: <b id="s">?</b> - Video MP4: <b id="m">?</b><br>Browser: %s<br>
 Qui sotto devi vedere barre colorate con un contatore e sentire un fischio.</p>""" % e(agente)
         + riproduttore("/prova.mp4", 290, agente) + """<script>
@@ -551,7 +706,7 @@ class Richiesta(BaseHTTPRequestHandler):
             elif url.path == "/tv":
                 self.testo(pagina_tv())
             elif url.path == "/tv/stato":
-                self.testo(html_tv())
+                self.json(stato_telecomando())
             elif sezione == "diretta" and trasmissione and vid == trasmissione.vid:
                 self.flusso(trasmissione)
             elif url.path == "/prova":
@@ -560,6 +715,10 @@ class Richiesta(BaseHTTPRequestHandler):
                 self.file(QUI / "static/prova.mp4", "video/mp4")
             elif url.path == "/stile.css":
                 self.file(QUI / "static/stile.css", "text/css; charset=utf-8")
+            elif url.path == "/app.js":
+                self.file(QUI / "static/app.js", "text/javascript; charset=utf-8")
+            elif url.path in ("/font/testo.ttf", "/font/titoli.ttf"):
+                self.file(QUI / "static" / url.path[1:], "font/ttf")
             elif url.path == "/lettore.swf":
                 self.file(QUI / "static/lettore.swf", "application/x-shockwave-flash")
             elif sezione == "video" and ID_VIDEO.fullmatch(vid):
@@ -569,7 +728,7 @@ class Richiesta(BaseHTTPRequestHandler):
             elif sezione == "copertina" and ID_VIDEO.fullmatch(vid):
                 self.copertina(vid)
             else:
-                self.testo(pagina("Non trovata", INDIETRO + "<h1>Pagina non trovata</h1>"), 404)
+                self.testo(pagina("Non trovata", "<h1>Pagina non trovata</h1>"), 404)
         except (ConnectionError, TimeoutError):
             self.close_connection = True  # la TV ha chiuso o ha saltato avanti nel video
 
@@ -587,15 +746,26 @@ class Richiesta(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return self.testo("Richiesta non valida", 400)
             dati = dict(urllib.parse.parse_qsl(self.rfile.read(int(lunghezza)).decode(errors="replace")))
-            if self.path == "/tv/trasmetti" and ID_VIDEO.fullmatch(dati.get("vid", "")):
-                trasmetti(dati["vid"], "completo" in dati)
-            elif self.path == "/tv/comando" and dati.get("azione") in ("pausa", "riprendi", "ferma"):
-                comanda(dati["azione"])
-            else:
+            azione, vid = dati.get("azione"), dati.get("vid", "")
+            if azione == "completo" and not vid and trasmissione:
+                vid = trasmissione.vid
+            if self.path != "/tv" or not (
+                    azione in ("pausa", "riprendi", "ferma", "salta")
+                    or azione in ("ora", "completo", "coda", "togli") and ID_VIDEO.fullmatch(vid)):
                 return self.testo("Richiesta non valida", 400)
-            self.vai("/tv")
+            comanda(azione, vid)
+            if "xhr" in dati:
+                self.json(stato_telecomando())
+            else:
+                self.vai("/tv")
         except (ConnectionError, TimeoutError):
             self.close_connection = True
+
+    def json(self, dati):
+        corpo = json.dumps(dati).encode()
+        self.testate(200, "application/json", len(corpo), Cache_Control="no-store")
+        if self.command != "HEAD":
+            self.wfile.write(corpo)
 
     def vai(self, dove):
         self.testate(303, "text/html; charset=utf-8", 0, Location=dove)
@@ -662,11 +832,13 @@ class Richiesta(BaseHTTPRequestHandler):
                 parte = intervallo(self.headers.get("Range"), totale)
             except ValueError:
                 return self.testate(416, tipo, 0, Content_Range="bytes */%d" % totale)
-            if tipo != "text/css; charset=utf-8":  # per capire dal registro cosa chiede la TV
+            if tipo.startswith("video/"):  # per capire dal registro cosa chiede la TV
                 print(self.client_address[0], self.command, self.path, self.headers.get("Range"),
                       self.headers.get("User-Agent"), flush=True)
             inizio, fine = parte or (0, totale - 1)
             altre = {"Accept_Ranges": "bytes"}
+            if tipo == "font/ttf":
+                altre["Cache_Control"] = "max-age=604800"
             if tipo in tv.CARATTERISTICHE:
                 altre.update({"transferMode.dlna.org": "Streaming",
                               "contentFeatures.dlna.org": tv.CARATTERISTICHE[tipo]})
@@ -699,7 +871,7 @@ def main():
     RUNTIME = runtime_js()
     print("Motore JavaScript per YouTube:", RUNTIME or "NESSUNO (YouTube potrebbe non funzionare)", flush=True)
     threading.Thread(target=aggiorna_meteo, daemon=True).start()
-    print("Pannello attivo sulla porta", config["porta"], flush=True)
+    print("Freesting attivo sulla porta", config["porta"], flush=True)
     ThreadingHTTPServer(("0.0.0.0", config["porta"]), Richiesta).serve_forever()
 
 

@@ -1,44 +1,118 @@
-/* Solo CSS che un browser TV del 2011 capisce: niente flex, grid o variabili. */
-body { margin: 0; background: #1a1b26; color: #c0caf5; font-family: Arial, sans-serif; font-size: 22px; line-height: 1.4; }
-#pagina { padding: 24px 40px; max-width: 1200px; margin: 0 auto; }
-a { color: #7aa2f7; text-decoration: none; }
-a:focus, a:hover, input:focus { outline: 5px solid #e0af68; }
-h1 { font-size: 28px; }
+/* Solo CSS che un browser TV del 2011 capisce: niente flex, grid, variabili o SVG.
+   I colori dei tasti sono quelli dei quattro tasti colorati di ogni telecomando:
+   giallo = guarda ora, verde = metti in coda, blu = avanti, rosso = ferma o togli. */
+@font-face { font-family: Bricolage; font-weight: normal; src: url(/font/testo.ttf) format("truetype"); }
+@font-face { font-family: Bricolage; font-weight: bold; src: url(/font/titoli.ttf) format("truetype"); }
 
-.ora { font-size: 110px; line-height: 1; font-weight: bold; color: #ffffff; }
-.data { font-size: 30px; }
-.meteo { font-size: 28px; color: #7dcfff; margin: 14px 0; }
-.dato { display: inline-block; margin-right: 28px; color: #a9b1d6; }
-.dato b { color: #9ece6a; }
+body { margin: 0; background: #14424b; color: #e9efe6; font-family: Bricolage, Arial, sans-serif; font-size: 20px; line-height: 1.4; }
+#pagina { max-width: 1180px; margin: 0 auto; padding: 22px 36px 48px 36px; }
+a { color: #ffffff; }
+a:focus, button:focus, input:focus { outline: 4px solid #ffffff; }
+h1, h2 { font-weight: bold; line-height: 1.15; margin: 0 0 12px 0; color: #ffffff; }
+h1 { font-size: 32px; }
+h2 { font-size: 26px; margin-top: 34px; }
+form { margin: 0; }
+img { border: 0; }
+button, input { font-family: Bricolage, Arial, sans-serif; font-size: 20px; }
+button { cursor: pointer; border: 0; -webkit-appearance: none; }
+.fine { clear: both; }
+.nascosto { position: absolute; left: -9999px; }
 
-.app { margin-top: 30px; }
-.icona { display: inline-block; width: 230px; padding: 38px 10px; margin: 0 16px 16px 0; background: #7aa2f7; color: #1a1b26; font-size: 28px; font-weight: bold; text-align: center; vertical-align: top; }
+/* testata: il pungiglione è il triangolo "play" */
+.testata { margin-bottom: 30px; }
+.marchio { display: inline-block; font-weight: bold; font-size: 34px; line-height: 1; text-decoration: none; margin-right: 34px; }
+.pungiglione { display: inline-block; width: 0; height: 0; border: 13px solid transparent; border-left: 22px solid #f6bd27; border-right: 0; margin-right: 10px; }
+.testata a.voce { display: inline-block; padding: 8px 0; margin-right: 26px; text-decoration: none; border-bottom: 4px solid #14424b; }
+.testata a.voce:hover, .testata a.qui { border-bottom-color: #f6bd27; }
 
-.tasto { display: inline-block; padding: 10px 22px; border: 0; background: #7aa2f7; color: #1a1b26; font-size: 22px; font-weight: bold; }
-.grande { padding: 22px 34px; font-size: 28px; margin: 0 8px 14px 0; }
-.secondario { background: #3b4261; color: #ffffff; }
-button { font-family: Arial, sans-serif; cursor: pointer; }
-.barra { margin: 0 0 20px 0; }
-label { display: block; }
-input { font-family: Arial, sans-serif; }
-#q { width: 55%; padding: 10px; border: 0; font-size: 24px; background: #ffffff; color: #1a1b26; }
+/* tasti */
+.tasto { display: inline-block; padding: 11px 18px; margin: 0 6px 8px 0; font-weight: bold; text-decoration: none; -webkit-border-radius: 9px; border-radius: 9px; background: #2b626d; color: #ffffff; }
+.giallo { background: #f6bd27; color: #0c2a31; }
+.verde { background: #6cc57a; color: #0c2a31; }
+.fatto { background: #14424b; color: #bfe8c6; }
+.rosso { background: #c6382f; color: #ffffff; }
+.link { background: none; padding: 0; color: #ffffff; text-decoration: underline; }
 
-.video { margin-top: 24px; }
-.scheda { display: inline-block; width: 240px; margin: 0 16px 22px 0; vertical-align: top; font-size: 18px; }
-.scheda img { display: block; background: #24283b; border: 0; }
-.scheda span { display: block; overflow: hidden; }
-.titolo { max-height: 50px; color: #ffffff; margin-top: 6px; }
-.canale { color: #a9b1d6; font-size: 16px; }
+/* home */
+.ora { font-weight: bold; font-size: 150px; line-height: 0.9; color: #ffffff; letter-spacing: -5px; }
+.data { font-size: 30px; margin-top: 14px; }
+.meteo { font-size: 24px; color: #c3d8d6; }
+.sulla-tv { display: block; margin: 24px 0 0 0; padding: 14px 18px; background: #0d3139; text-decoration: none; -webkit-border-radius: 9px; border-radius: 9px; }
+.cerca { margin: 34px 0; }
+.cerca label { display: block; margin-bottom: 8px; }
+#q { width: 60%; padding: 12px 14px; border: 0; font-size: 24px; margin: 0 8px 8px 0; background: #ffffff; color: #0c2a31; -webkit-border-radius: 9px; border-radius: 9px; }
+.cerca .tasto { font-size: 24px; padding: 12px 24px; }
+.pc { margin-top: 44px; color: #c3d8d6; font-size: 18px; }
+.dato { display: inline-block; margin-right: 24px; }
+
+/* video */
+.scheda { display: inline-block; width: 258px; margin: 0 22px 26px 0; vertical-align: top; }
+.scheda img { display: block; width: 258px; height: 145px; background: #0d3139; }
+.scheda .foto { display: block; position: relative; }
+.durata { position: absolute; right: 6px; bottom: 6px; padding: 1px 7px; background: #0c2a31; color: #ffffff; font-size: 16px; }
+.nome { display: block; height: 50px; overflow: hidden; font-size: 18px; line-height: 25px; margin: 9px 0 2px 0; color: #ffffff; text-decoration: none; }
+.canale { display: block; height: 23px; overflow: hidden; color: #c3d8d6; font-size: 16px; margin-bottom: 9px; }
+.scheda .tasto { font-size: 17px; padding: 8px 13px; }
+
+/* telecomando: un oggetto, non una pagina */
+.telecomando { float: left; width: 330px; padding: 20px 22px 26px 22px; background: #0a2329; -webkit-border-radius: 34px 34px 54px 54px; border-radius: 34px 34px 54px 54px; }
+.schermo { background: #d7e3d0; color: #0c2a31; padding: 14px 16px; -webkit-border-radius: 14px; border-radius: 14px; }
+#titolo { font-weight: bold; font-size: 20px; line-height: 25px; height: 50px; overflow: hidden; }
+#stato-tv { font-size: 17px; line-height: 23px; min-height: 46px; margin-top: 6px; }
+.guasto #stato-tv { color: #9c1c14; font-weight: bold; }
+.binario { height: 7px; background: #a9bba6; margin-top: 8px; }
+#avanzamento { height: 7px; width: 0; background: #0c2a31; }
+#tempo { font-size: 16px; height: 22px; margin-top: 4px; }
+.pulsantiera { text-align: center; padding: 26px 0 20px 0; white-space: nowrap; }
+.chiave { width: 74px; height: 74px; padding: 0; margin: 0 6px; vertical-align: middle; -webkit-border-radius: 37px; border-radius: 37px; background: #21535d; }
+.chiave.giallo { width: 122px; height: 122px; background: #f6bd27; -webkit-border-radius: 61px; border-radius: 61px; }
+.chiave.rosso { background: #c6382f; }
+.chiave.blu { background: #2f6fd0; }
+.chiave:active { background: #ffffff; }
+.segno { display: block; margin: 0 auto; }
+.play { width: 0; height: 0; border-style: solid; border-color: transparent transparent transparent #0c2a31; border-width: 25px 0 25px 42px; position: relative; left: 6px; }
+.pausa { width: 14px; height: 46px; border-left: 14px solid #0c2a31; border-right: 14px solid #0c2a31; }
+.stop { width: 26px; height: 26px; background: #ffffff; }
+.salta { width: 0; height: 26px; border-right: 6px solid #ffffff; position: relative; left: 12px; }
+.salta span { position: absolute; right: 2px; top: 0; width: 0; height: 0; border-style: solid; border-color: transparent transparent transparent #ffffff; border-width: 13px 0 13px 22px; }
+.dopo { color: #c3d8d6; font-size: 17px; line-height: 23px; height: 46px; overflow: hidden; text-align: center; }
+.piano-b { text-align: center; margin-top: 16px; font-size: 16px; }
+.piano-b button { font-size: 16px; }
+.accanto { margin-left: 414px; }
+.accanto h2 { margin-top: 0; }
+#coda { margin-bottom: 34px; }
+.riga { position: relative; min-height: 68px; padding: 0 124px 0 136px; margin-bottom: 12px; }
+.riga img { position: absolute; left: 0; top: 0; width: 120px; height: 68px; background: #0d3139; }
+.riga .nome { margin: 0; }
+.riga form { position: absolute; right: 0; top: 10px; }
+.riga .tasto { font-size: 17px; margin: 0; }
+.accanto .scheda { width: 218px; }
+.accanto .scheda img { width: 218px; height: 123px; }
+
 video { display: block; width: 100%; max-width: 960px; height: 540px; background: #000000; margin-bottom: 14px; }
-.attesa { font-size: 32px; color: #e0af68; }
-.errore { color: #f7768e; }
+.attesa { font-size: 28px; color: #f6bd27; }
+.errore { color: #ffb9b0; }
 
-@media (max-width: 700px) {
-  #pagina { padding: 16px; }
-  .ora { font-size: 80px; }
-  .icona { display: block; width: auto; margin-right: 0; }
-  #q { width: 94%; margin-bottom: 10px; }
-  .scheda { display: block; width: auto; }
-  .scheda img { width: 100%; height: auto; }
+@media (max-width: 860px) {
+  #pagina { padding: 16px 16px 40px 16px; }
+  .testata { margin-bottom: 22px; }
+  .marchio { display: block; font-size: 30px; margin: 0 0 8px 0; }
+  .pungiglione { border-width: 10px 0 10px 17px; margin-right: 7px; }
+  .testata a.voce { margin-right: 22px; }
+  .chiave { width: 66px; height: 66px; margin: 0 3px; }
+  .chiave.giallo { width: 108px; height: 108px; }
+  .riga { padding: 0 86px 0 108px; min-height: 54px; }
+  .riga img { width: 96px; height: 54px; }
+  .riga form { top: 6px; }
+  .ora { font-size: 96px; letter-spacing: -3px; }
+  .data { font-size: 24px; }
+  .meteo { font-size: 20px; }
+  #q { width: 100%; -webkit-box-sizing: border-box; box-sizing: border-box; margin-right: 0; }
+  .telecomando { float: none; width: auto; max-width: 330px; margin: 0 auto 34px auto; }
+  .accanto { margin-left: 0; }
+  .scheda, .accanto .scheda { display: block; position: relative; width: auto; min-height: 140px; padding-left: 156px; margin: 0 0 18px 0; }
+  .scheda .foto { position: absolute; left: 0; top: 0; }
+  .scheda img, .accanto .scheda img { width: 144px; height: 81px; }
+  .nome { margin-top: 0; }
   video { height: auto; }
 }

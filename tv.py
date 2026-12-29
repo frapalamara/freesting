@@ -91,6 +91,8 @@ def comando(tv, azione, attesa=10, **argomenti):
     except urllib.error.HTTPError as err:
         print("TV:", azione, err.code, err.read(2000).decode(errors="replace"), flush=True)
         raise ErroreTV("La TV ha rifiutato il comando %s" % azione) from err
+    except ET.ParseError as err:
+        raise ErroreTV("Risposta della TV non comprensibile") from err
     return {n.tag: n.text or "" for n in risposta.iter() if not len(n)}
 
 
@@ -118,3 +120,12 @@ def riproduci(tv, url, titolo, tipo):
 
 def stato(tv):
     return comando(tv, "GetTransportInfo").get("CurrentTransportState", "")
+
+
+def posizione(tv):
+    """Secondi trascorsi; 0 se la TV non lo dice."""
+    try:
+        ore, minuti, secondi = comando(tv, "GetPositionInfo").get("RelTime", "").split(":")
+        return int(ore) * 3600 + int(minuti) * 60 + int(float(secondi))
+    except ValueError:
+        return 0

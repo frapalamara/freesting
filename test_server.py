@@ -48,10 +48,12 @@ class Prove(unittest.TestCase):
             self.assertEqual(self.get(p)[0].status, 404, p)
 
     def test_testo_esterno_neutralizzato(self):
-        video = [{"id": "a" * 11, "title": "<script>x</script>", "channel": "<b>", "duration": 61}]
-        with mock.patch.object(server, "cerca", return_value=video):
+        scheda = {"title": "<script>x</script>", "channel": "<b>", "duration": 61}
+        with mock.patch.dict(server.schede, {"a" * 11: scheda}), \
+                mock.patch.object(server, "elenca", return_value=["a" * 11]):
             corpo = self.get("/youtube?q=%22%3E%3Cscript%3E")[1].decode()
         self.assertNotIn("<script>", corpo)
+        self.assertNotIn("<b>", corpo)
         self.assertIn("1:01", corpo)
 
     def test_lettore_adatto_al_browser(self):
@@ -70,11 +72,43 @@ class Prove(unittest.TestCase):
 
     def test_comandi_tv(self):
         with mock.patch.object(server, "trasmetti") as trasmetti:
-            self.assertEqual(self.post("/tv/trasmetti", "vid=abcdefghij-").getheader("Location"), "/tv")
+            self.assertEqual(self.post("/tv", "azione=ora&vid=abcdefghij-").getheader("Location"), "/tv")
             trasmetti.assert_called_once_with("abcdefghij-", False)
-            self.assertEqual(self.post("/tv/trasmetti", "vid=../../etc").status, 400)
-            self.assertEqual(self.post("/tv/trasmetti", "vid=abcdefghij-", Origin="http://altrosito.it").status, 403)
+            self.assertEqual(self.post("/tv", "azione=ora&vid=../../etc").status, 400)
+            self.assertEqual(self.post("/tv", "azione=spegni").status, 400)
+            self.assertEqual(self.post("/tv", "azione=ora&vid=abcdefghij-", Origin="http://altrosito.it").status, 403)
             trasmetti.assert_called_once()
+
+    def test_coda_e_prossimo(self):
+        a, b, c = "a" * 11, "b" * 11, "c" * 11
+        finito = server.Trasmissione(a, False)
+        with mock.patch.multiple(server, coda=[], cronologia=[a], simili={a: [a, c]}, trasmissione=finito,
+                                 schede={v: {"title": v} for v in (a, b, c)}), \
+                mock.patch.object(server, "trasmetti") as trasmetti:
+            server.prossimo(finito)          # fine del video, coda vuota: non parte niente
+            trasmetti.assert_not_called()
+            server.prossimo()                # tasto "prossimo", coda vuota: primo suggerito non ancora visto
+            trasmetti.assert_called_with(c)
+            server.comanda("coda", b)
+            server.comanda("coda", b)
+            self.assertEqual(server.coda, [b])
+            server.prossimo(finito)
+            trasmetti.assert_called_with(b)
+            trasmetti.reset_mock()
+            server.prossimo(server.Trasmissione(c, False))  # avviso in ritardo di un video già sostituito
+            trasmetti.assert_not_called()
+            server.comanda("togli", b)
+            self.assertEqual(server.coda, [])
+
+    def test_fine_video(self):
+        for posizioni, durata, avanza in (((50, 95), 100, True), ((10, 30), 100, False), ((0, 0), 1, True)):
+            t = server.Trasmissione("a" * 11, False)
+            t.durata = durata
+            with mock.patch.object(server.time, "sleep"), mock.patch.object(server, "prossimo") as prossimo, \
+                    mock.patch.object(server.tv, "stato", side_effect=["STOPPED", "PLAYING", "PLAYING", "STOPPED", "STOPPED"]), \
+                    mock.patch.object(server.tv, "posizione", side_effect=posizioni):
+                t.sorveglia()
+            self.assertEqual(prossimo.called, avanza, posizioni)
 
     def test_link_incollato(self):
         for link in ("https://youtu.be/abcdefghij-?si=x", "https://www.youtube.com/watch?app=m%26v=abcdefghij-",
